@@ -1,0 +1,124 @@
+name: Verify bounded gc_iupac counting and benchmark FASTA reads
+on:
+  push:
+    branches: ['verify/iupac-blocks-ac2121f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11','3.12','3.14']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9e138d6a3584374b9bc49be5d22d20bc4eed407e
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check submission
+        run: |
+          git log -2 --format=%H
+          git fetch --no-tags origin refs/heads/verify/iupac-ac2121f
+          test "$(git rev-parse FETCH_HEAD^)" = 2e47c66dea04f1a63311092cca582bffdd9850ad
+          test "$(git rev-parse FETCH_HEAD^^)" = da7eafd63f8bcfc89995c61a16d9732b20d5fac0
+          test "$(git rev-parse HEAD)" = 9e138d6a3584374b9bc49be5d22d20bc4eed407e
+          test "$(git rev-parse HEAD^)" = ac2121f6143275af897eea166590a094f40b7831
+          git diff --check HEAD^ HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install and run sequence tests
+        run: |
+          python -m pip install . pytest numpy
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Verify exact results and compare gc_iupac only
+        run: |
+          python -u - <<'PY'
+          import ast, gc, itertools, platform, random, re, statistics, subprocess, timeit, tracemalloc
+          from pathlib import Path
+          import pyfaidx
+          from pyfaidx import Sequence
+          print("ENV",platform.platform(),platform.python_version(),pyfaidx.__file__)
+          assert Path(pyfaidx.__file__).resolve()==Path("pyfaidx/__init__.py").resolve()
+          source=subprocess.check_output(['git','show','HEAD^:pyfaidx/__init__.py'],text=True)
+          method=next(f for f in ast.walk(ast.parse(source)) if isinstance(f,ast.FunctionDef) and f.name=="gc_iupac")
+          scope={"re":re}
+          exec(compile(ast.Module(body=[method],type_ignores=[]),"parent","exec"),scope)
+          old=scope['gc_iupac'].fget
+          new=Sequence.gc_iupac.fget
+          prior=subprocess.check_output(['git','show','da7eafd63f8bcfc89995c61a16d9732b20d5fac0:pyfaidx/__init__.py'],text=True)
+          method=next(f for f in ast.walk(ast.parse(prior)) if isinstance(f,ast.FunctionDef) and f.name=="gc_iupac")
+          scope={"_IUPAC_GC":pyfaidx._IUPAC_GC,"_NON_IUPAC":pyfaidx._NON_IUPAC}
+          exec(compile(ast.Module(body=[method],type_ignores=[]),"grouped","exec"),scope)
+          grouped=scope['gc_iupac'].fget
+          def outcome(fn,s):
+              try: return fn(s).hex()
+              except ZeroDivisionError as e: return type(e).__name__,str(e)
+          cases=0
+          def check(text):
+              global cases
+              s=Sequence(seq=text)
+              assert outcome(old,s)==outcome(new,s)==outcome(grouped,s),repr(text[:70])
+              cases+=1
+          alphabet="ACGTMRWSYKVHDBN-"
+          for size in range(4):
+              for codes in itertools.product(alphabet,repeat=size):
+                  check(''.join(codes))
+          for i in range(0x110000):
+              ch=chr(i)
+              if i<256 or any(x in alphabet[:-1] for x in ch.upper()):
+                  check(ch+'NN')
+          print('CONTROL',cases,'short combinations and Unicode cases')
+          rand=random.Random(931)
+          chars=alphabet+alphabet.lower()+'.*? \n0xUußſé\0\ud800'
+          for j in range(10000):
+              check(''.join(rand.choices(chars,k=rand.randrange(400))))
+          for blocks in [1,2,4,12]:
+              for offset in range(-3,4):
+                  size=8192*blocks+offset
+                  check(''.join(rand.choices(chars,k=size)))
+                  check('-'*size+'sVnHD')
+                  check('a'*(size-2)+'ßſ')
+          print('CONTROL',cases,'total comparisons including 10000 random inputs; float.hex or exception identical')
+          header,chr17=Path('tests/data/chr17.hg19.part.fa').read_text().splitlines()
+          assert header=='>chr17' and len(chr17)==40000
+          for tag,text,n in [('short',chr17[:100],10000),('chr17',chr17,35),('iupac',alphabet[:-1]*40000,2),('gaps','AcgTn-'*100000,2)]:
+              check(text)
+              seq=Sequence(seq=text)
+              funcs={'old':old,'grouped':grouped,'new':new}
+              timings={k:[] for k in funcs}
+              for order in list(itertools.permutations(funcs))*2:
+                  for k in order:
+                      elapsed=timeit.timeit(lambda:funcs[k](seq),number=n)
+                      timings[k].append(elapsed*1e6/n)
+              peaks={}
+              for k,fn in funcs.items():
+                  gc.collect()
+                  tracemalloc.start()
+                  fn(seq)
+                  peaks[k]=tracemalloc.get_traced_memory()[1]
+                  tracemalloc.stop()
+              print('RESULT',tag,len(text),'calls per round',n,'median us',{k:round(statistics.median(v),3) for k,v in timings.items()},'peak bytes',peaks)
+          # Include fetching the entire chromosome fragment on a warm, open FASTA.
+          import tempfile, shutil
+          with tempfile.TemporaryDirectory() as folder:
+              path=shutil.copy('tests/data/chr17.hg19.part.fa',folder)
+              with pyfaidx.Fasta(path) as fa:
+                  def fetch(fn):
+                      return fn(fa['chr17'][:])
+                  assert fetch(old).hex()==fetch(new).hex()==old(Sequence(seq=chr17)).hex()
+                  rows={old:[],new:[]}
+                  for r in range(12):
+                      for fn in ((old,new) if r%2==0 else (new,old)):
+                          rows[fn].append(timeit.timeit(lambda:fetch(fn),number=35)*1e6/35)
+                  print('RESULT warm fetch + GC median us',*[round(statistics.median(rows[f]),3) for f in (old,new)])
+          PY
+      - name: Run complete upstream pytest suite
+        if: matrix.python == '3.12'
+        run: |
+          python -m pip install -r dev-requirements.txt pysam
+          python tests/data/download_gene_fasta.py
+          python -m pytest -q tests
