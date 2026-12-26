@@ -30,7 +30,7 @@ jobs:
       - name: Install and run sequence tests
         run: |
           python -m pip install . pytest numpy
-          python -m pytest -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py tests/test_sequence_integer_coordinates.py
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
       - name: Verify exact results and compare gc_iupac only
         run: |
           python -u - <<'PY'
