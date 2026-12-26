@@ -35,6 +35,10 @@ except ImportError:
 __version__ = version("pyfaidx")
 
 _NON_ACGT = bytes(i for i in range(128) if i not in b'ACGT')
+_NON_IUPAC = bytes(i for i in range(128) if i not in b'ACGTMRWSYKVHDBN')
+# Group codes with the same GC contribution: 1, 2/3, 1/2 and 1/3.
+_IUPAC_GC = bytes.maketrans(b'SCG' b'BV' b'MRYKN' b'HD',
+                            b'GGG' b'BB' b'NNNNN' b'HH')
 dna_bases = re.compile(r'([ACTGNactgnYRWSKMDVHBXyrwskmdvhbx]+)')
 
 class KeyFunctionError(ValueError):
@@ -329,12 +333,18 @@ class Sequence(object):
         >>> y == 0.39
         True
         """
-        trimSeq = re.sub(r'[^ACGTMRWSYKVHDBN]', '', self.seq.upper())
-        gc = sum(trimSeq.count(i) for i in 'SCG')
-        gc += sum(trimSeq.count(i) for i in 'BV') * (2 / 3)
-        gc += sum(trimSeq.count(i) for i in 'MRYKN') * 0.5
-        gc += sum(trimSeq.count(i) for i in 'HD') / 3
-        return gc / len(trimSeq)
+        # Count in blocks to avoid making copies of a whole chromosome.
+        block_size = 8192
+        total = full = two_thirds = half = one_third = 0
+        for i in range(0, len(self.seq), block_size):
+            seq = self.seq[i:i + block_size].upper().encode('ascii', 'ignore')
+            bases = seq.translate(_IUPAC_GC, _NON_IUPAC)
+            total += len(bases)
+            full += bases.count(b'G')
+            two_thirds += bases.count(b'B')
+            half += bases.count(b'N')
+            one_third += bases.count(b'H')
+        return (full + two_thirds * (2 / 3) + half * 0.5 + one_third / 3) / total
 
 
 class IndexRecord(
