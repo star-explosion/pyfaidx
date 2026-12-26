@@ -1,0 +1,89 @@
+name: Check FASTA wrapping
+on:
+  push:
+    branches: ['verify/wrap-sequence-1f37f72']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1f37f7220c53a905ca483ce6cec14ddae0764bd0
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pyfaidx and test dependencies
+        run: |
+          git rev-parse HEAD
+          python -m pip install -r dev-requirements.txt pysam
+          python -m pip install .
+      - name: Compare CLI output and time with the parent
+        run: |
+          python - <<'PY'
+          import ast
+          import contextlib
+          import io
+          import itertools
+          import pathlib
+          import platform
+          import statistics
+          import subprocess
+          import time
+          import tracemalloc
+          import pyfaidx
+          from pyfaidx import cli
+
+          print(platform.platform(), platform.python_version(), pyfaidx.__file__)
+          base = subprocess.check_output(['git', 'show', '6d00d6d22249d7c7937c45899896409143ecd488:pyfaidx/__init__.py'], text=True)
+          fn = next(n for n in ast.parse(base).body if isinstance(n, ast.FunctionDef) and n.name == 'wrap_sequence')
+          ns = dict(zip_longest=itertools.zip_longest)
+          exec(compile(ast.Module(body=[fn], type_ignores=[]), '<baseline>', 'exec'), ns)
+          old, new = ns['wrap_sequence'], cli.wrap_sequence
+          for width, length, nl in itertools.product([0,1,2,3,4,7,60,10000], [0,1,3,4,59,60,61,200], ['\n','\r','\r\n']):
+              seq = ('ACGT' * 50)[:length]
+              assert list(old(width, seq, newline=nl)) == list(new(width, seq, newline=nl))
+          print('192 equivalence cases passed')
+          path = pathlib.Path('tests/data/chr17.hg19.part.fa')
+          name, seq = path.read_text().splitlines()
+          assert name == '>chr17' and len(seq) == 40000
+          for width in [40000,60,3]:
+              p = path if width == 40000 else path.with_name('wrapped' + str(width) + '.fa')
+              if p != path:
+                  p.write_text(name + '\n' + ''.join(old(width,seq)))
+              args = [str(p)] + ['chr17:1-100'] * 100
+              def run(f):
+                  cli.wrap_sequence = f
+                  with contextlib.redirect_stdout(io.StringIO()) as out:
+                      cli.main(args)
+                  return out.getvalue()
+              expected = run(old)
+              assert run(new) == expected
+              lines = expected.splitlines()
+              assert len([l for l in lines if l.startswith('>')]) == 100
+              assert ''.join(l for l in lines if not l.startswith('>')) == seq[:100]*100
+              timings = {old: [], new: []}
+              for i in range(12):
+                  for f in ([old,new] if i%2 == 0 else [new,old]):
+                      t = time.perf_counter()
+                      result = run(f)
+                      timings[f].append((time.perf_counter()-t)*1000)
+                      assert result == expected
+              a,b = [statistics.median(timings[f]) for f in (old,new)]
+              print(f'RESULT width={width} old_ms={a:.3f} new_ms={b:.3f} speedup={a/b:.2f} output=identical')
+              peak = []
+              for f in (old,new):
+                  tracemalloc.start()
+                  list(f(width,seq[:100]))
+                  peak.append(tracemalloc.get_traced_memory()[1])
+                  tracemalloc.stop()
+              print('PEAK wrap_sequence only (bytes)', width, *peak)
+          PY
+      - name: Run the project tests
+        run: |
+          python tests/data/download_gene_fasta.py
+          python -m pytest -q tests
