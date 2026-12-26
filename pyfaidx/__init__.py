@@ -35,6 +35,10 @@ except ImportError:
 __version__ = version("pyfaidx")
 
 _NON_ACGT = bytes(i for i in range(128) if i not in b'ACGT')
+_NON_IUPAC = bytes(i for i in range(128) if i not in b'ACGTMRWSYKVHDBN')
+# Group codes with the same GC contribution: 1, 2/3, 1/2 and 1/3.
+_IUPAC_GC = bytes.maketrans(b'SCG' b'BV' b'MRYKN' b'HD',
+                            b'GGG' b'BB' b'NNNNN' b'HH')
 dna_bases = re.compile(r'([ACTGNactgnYRWSKMDVHBXyrwskmdvhbx]+)')
 
 class KeyFunctionError(ValueError):
@@ -329,12 +333,13 @@ class Sequence(object):
         >>> y == 0.39
         True
         """
-        trimSeq = re.sub(r'[^ACGTMRWSYKVHDBN]', '', self.seq.upper())
-        gc = sum(trimSeq.count(i) for i in 'SCG')
-        gc += sum(trimSeq.count(i) for i in 'BV') * (2 / 3)
-        gc += sum(trimSeq.count(i) for i in 'MRYKN') * 0.5
-        gc += sum(trimSeq.count(i) for i in 'HD') / 3
-        return gc / len(trimSeq)
+        seq = self.seq.upper().encode('ascii', 'ignore')
+        bases = seq.translate(_IUPAC_GC, _NON_IUPAC)
+        gc = bases.count(b'G')
+        gc += bases.count(b'B') * (2 / 3)
+        gc += bases.count(b'N') * 0.5
+        gc += bases.count(b'H') / 3
+        return gc / len(bases)
 
 
 class IndexRecord(

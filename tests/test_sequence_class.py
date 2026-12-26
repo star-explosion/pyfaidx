@@ -76,6 +76,16 @@ def test_gc_iupac_matches_concrete_bases(code, bases):
     assert Sequence(seq=code + code.lower()).gc_iupac == pytest.approx(expected)
 
 
+def test_gc_iupac_mixed_codes_and_gaps():
+    assert Sequence(seq="aG-vNhW.X").gc_iupac == pytest.approx(2.5 / 6)
+
+
+@pytest.mark.parametrize("seq", ["", "X.-"])
+def test_gc_iupac_no_valid_bases(seq):
+    with pytest.raises(ZeroDivisionError):
+        Sequence(seq=seq).gc_iupac
+
+
 def test_gc_strict_ignores_ambiguous_bases_and_gaps():
     assert Sequence(seq="aCgGtNnRys-").gc_strict == 3 / 5
 
