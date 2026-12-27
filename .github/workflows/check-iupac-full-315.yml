@@ -1,0 +1,71 @@
+name: Run the upstream Python 3.15 test suite on three systems after #309
+on:
+  push:
+    branches: ['verify/iupac-full-315-75caec7']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.15']
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          ref: 75caec79d98165589aa433408b4b8ce860257792
+      - name: Verify candidate and upstream
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 75caec79d98165589aa433408b4b8ce860257792
+          test "$(git rev-parse HEAD^)" = faf47462918177234dddae683726019fa48263dc
+          git log -2 --format=%H
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          
+      - name: install macOS dependencies
+        if: ${{ matrix.os == 'macos-latest' }}
+        run: brew install -q samtools bcftools xz
+          
+      - name: setup python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+        
+      - name: upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: pip install development dependencies
+        run: |
+          python -m pip install cython
+          python -m pip install -r dev-requirements.txt
+          
+      - name: install pysam under Linux
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        run: python -m pip install pysam
+          
+      - name: install pyfaidx from current branch
+        run: python -m pip install .
+        
+      - name: download test data
+        run: python tests/data/download_gene_fasta.py
+        
+      - name: run pyfaidx tests
+        run: |
+          python -c "import platform, sys, pyfaidx, pathlib; print('ENV',sys.version,platform.machine(),pyfaidx.__file__); assert pathlib.Path(pyfaidx.__file__).resolve()==pathlib.Path('pyfaidx/__init__.py').resolve()"
+          pytest --cov=pyfaidx --cov-report=xml tests
+      - name: Verify coverage of updated method
+        run: |
+          python -c "import coverage,pyfaidx,inspect; cov=coverage.Coverage(); cov.load(); src=pyfaidx.Sequence.gc_iupac.fget; lines,start=inspect.getsourcelines(src); code=set(range(start,start+len(lines))); _,stmt,_,missing,_=cov.analysis2(pyfaidx.__file__); print('CONTROL gc_iupac', len(code.intersection(stmt)), 'statements, missing',sorted(code.intersection(missing))); assert code.intersection(stmt) and not code.intersection(missing)"
+        
