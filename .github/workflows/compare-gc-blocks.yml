@@ -1,0 +1,117 @@
+name: Compare block sizes and measure peak RSS for gc_iupac
+on:
+  push:
+    branches: ['verify/compare-gc-blocks-323d929']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.15']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 323d9296f469a0ca8f11ebe8c8cb1ed0a90504b9
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - name: Check commits
+        run: |
+          test "$(git -C current rev-parse HEAD)" = 323d9296f469a0ca8f11ebe8c8cb1ed0a90504b9
+          test "$(git -C current rev-parse HEAD^)" = ac2121f6143275af897eea166590a094f40b7831
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original ac2121f6143275af897eea166590a094f40b7831
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Install and run sequence tests
+        working-directory: current
+        run: |
+          python -m pip install . pytest numpy
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Compare block sizes and measure process memory in isolated interpreters
+        working-directory: current
+        run: |
+          python -u - <<'PY'
+          import ast, gc, itertools, json, os, platform, random, re, statistics, subprocess, sys, time, tracemalloc
+          from pathlib import Path
+          import pyfaidx
+          from pyfaidx import Sequence
+          assert Path(pyfaidx.__file__).resolve()==Path('pyfaidx/__init__.py').resolve()
+          print('ENV',platform.platform(),platform.python_version())
+          source=Path('pyfaidx/__init__.py').read_text()
+          def get_func(text):
+              fn=next(n for n in ast.walk(ast.parse(text)) if isinstance(n,ast.FunctionDef) and n.name=='gc_iupac')
+              fn.decorator_list=[]
+              scope=vars(pyfaidx).copy()
+              exec(compile(ast.Module(body=[fn],type_ignores=[]),'compare_block.py','exec'),scope)
+              return scope['gc_iupac']
+          old=get_func(subprocess.check_output(['git','show','HEAD^:pyfaidx/__init__.py'],text=True))
+          current=Sequence.gc_iupac.fget
+          key='block_size = 8192'
+          assert source.count(key)==1
+          sizes=[1024,4096,8192,16384,65536,262144,sys.maxsize]
+          funcs={size:current if size==8192 else get_func(source.replace(key,'block_size = '+str(size))) for size in sizes}
+          fragment=Path('tests/data/chr17.hg19.part.fa').read_text().splitlines()[1]
+          assert len(fragment)==40000
+          texts={'repeated':fragment*32,'ambiguous':'SCGBVMRYKNHDATW-'*80000,'mostly_N':'N'*1279999+'G','lower':'acgtn-'*213333+'ac','sparse_unicode':('A'*8191+'ſ')*156+'v'}
+          for label,text in texts.items():
+              seq=Sequence(seq=text)
+              ref=old(seq).hex()
+              samples={k:[] for k in sizes}
+              for size,f in funcs.items():assert f(seq).hex()==ref
+              for order in (sizes,list(reversed(sizes))):
+                  for offset in range(len(sizes)):
+                      for size in order[offset:]+order[:offset]:
+                          f=funcs[size]
+                          start=time.perf_counter_ns()
+                          result=f(seq)
+                          elapsed=time.perf_counter_ns()-start
+                          assert result.hex()==ref
+                          samples[size].append(elapsed/1e6)
+              peaks=[]
+              for size in sizes:
+                  tracemalloc.start()
+                  assert funcs[size](seq).hex()==ref
+                  peaks.append(tracemalloc.get_traced_memory()[1])
+                  tracemalloc.stop()
+              print('BLOCK',label,len(text),'sizes',sizes,'median ms',[round(statistics.median(samples[k]),4) for k in sizes],'peak bytes',peaks,flush=True)
+          print('CONTROL 5 inputs x 7 block sizes, 14 balanced calls per cell, exact float results')
+          worker="""
+          from pathlib import Path
+          import pyfaidx, time, sys, resource, gc, json
+          from pyfaidx import Sequence
+          assert Path(pyfaidx.__file__).resolve()==Path("pyfaidx/__init__.py").resolve()
+          tag=sys.argv[1]
+          fragment=Path('tests/data/chr17.hg19.part.fa').read_text().splitlines()[1]
+          text={'repeat':lambda:fragment*320,'mixed':lambda:'AcgTn-'*2133333+'AC','ambiguous':lambda:'SCGBVMRYKNHDATW'*853333+'ACGTN','sparse_unicode':lambda:('A'*8191+'ſ')*1562+'A'*4096}[tag]()
+          assert len(text)==12800000
+          seq=Sequence(seq=text)
+          gc.collect()
+          baseline=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          start=time.perf_counter()
+          result=seq.gc_iupac
+          elapsed=time.perf_counter()-start
+          peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          print(json.dumps([result.hex(),elapsed*1000,baseline/1024,peak/1024]))
+          """
+          for label in ('repeat','mixed','ambiguous','sparse_unicode'):
+              samples={mode:[] for mode in ('original','current')}
+              expected=None
+              for i in range(7):
+                  order=list(samples)
+                  if i%2==0:order.reverse()
+                  for mode in order:
+                      result,ms,initial,rss=json.loads(subprocess.check_output([sys.executable,'-B','-c',worker,label],cwd=Path('..')/mode,text=True))
+                      if expected is None:expected=result
+                      assert result==expected
+                      if i:samples[mode].append((ms,initial,rss))
+              for mode,rows in samples.items():
+                  print('RESULT',label,mode,'median ms, pre-call high water MiB, final peak MiB',*[round(statistics.median(x),3) for x in zip(*rows)],'ms range',round(min(x[0] for x in rows),2),round(max(x[0] for x in rows),2),flush=True)
+          print('CONTROL 56 independent processes, exact same float per input')
+          PY
