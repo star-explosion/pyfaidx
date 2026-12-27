@@ -35,6 +35,9 @@ except ImportError:
 __version__ = version("pyfaidx")
 
 _NON_ACGT = bytes(i for i in range(128) if i not in b'ACGT')
+# Map IUPAC codes to representatives by GC weight: 1, 2/3, 1/2, 1/3, 0.
+_IUPAC_GC = bytes.maketrans(b'SCG' b'BV' b'MRYKN' b'HD' b'AT',
+                            b'GGG' b'BB' b'NNNNN' b'HH' b'AA')
 dna_bases = re.compile(r'([ACTGNactgnYRWSKMDVHBXyrwskmdvhbx]+)')
 
 class KeyFunctionError(ValueError):
@@ -329,12 +332,20 @@ class Sequence(object):
         >>> y == 0.39
         True
         """
-        trimSeq = re.sub(r'[^ACGTMRWSYKVHDBN]', '', self.seq.upper())
-        gc = sum(trimSeq.count(i) for i in 'SCG')
-        gc += sum(trimSeq.count(i) for i in 'BV') * (2 / 3)
-        gc += sum(trimSeq.count(i) for i in 'MRYKN') * 0.5
-        gc += sum(trimSeq.count(i) for i in 'HD') / 3
-        return gc / len(trimSeq)
+        # Count in blocks to avoid making copies of a whole chromosome.
+        block_size = 8192
+        full = two_thirds = half = one_third = zero = 0
+        for i in range(0, len(self.seq), block_size):
+            seq = self.seq[i:i + block_size].upper().encode('ascii', 'ignore')
+            bases = seq.translate(_IUPAC_GC)
+            full += bases.count(b'G')
+            two_thirds += bases.count(b'B')
+            half += bases.count(b'N')
+            one_third += bases.count(b'H')
+            zero += bases.count(b'A')
+        # Only these five groups contribute to the denominator.
+        total = full + two_thirds + half + one_third + zero
+        return (full + two_thirds * (2 / 3) + half * 0.5 + one_third / 3) / total
 
 
 class IndexRecord(
