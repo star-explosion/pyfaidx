@@ -1,0 +1,108 @@
+name: Compare multiline FASTA and BGZF windows with gc_iupac
+on:
+  push:
+    branches: ['verify/multiline-iupac-323d929']
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 323d9296f469a0ca8f11ebe8c8cb1ed0a90504b9
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check revisions and install dependencies
+        run: |
+          set -eu
+          git -C candidate log -2 --format=%H
+          test "$(git -C candidate rev-parse HEAD)" = 323d9296f469a0ca8f11ebe8c8cb1ed0a90504b9
+          test "$(git -C candidate rev-parse HEAD^)" = ac2121f6143275af897eea166590a094f40b7831
+          git -C candidate diff --check HEAD^ HEAD
+          git -C candidate worktree add --detach ../parent ac2121f6143275af897eea166590a094f40b7831
+          test "$(git -C parent rev-parse HEAD)" = ac2121f6143275af897eea166590a094f40b7831
+          python -m pip install ./candidate biopython
+      - name: Time indexed slicing and GC calculation on identical windows
+        run: |
+          python -u - <<'PY'
+          import importlib.util
+          import platform
+          import random
+          import shutil
+          import statistics
+          import sys
+          import time
+          from pathlib import Path
+          from Bio import bgzf, __version__ as bioversion
+
+          print('ENV', platform.platform(), platform.python_version(), 'biopython', bioversion)
+          versions = []
+          for name in ('parent', 'candidate'):
+              p = Path(name) / 'pyfaidx/__init__.py'
+              spec = importlib.util.spec_from_file_location(name, p)
+              module = importlib.util.module_from_spec(spec)
+              sys.modules[name] = module
+              spec.loader.exec_module(module)
+              assert Path(module.Sequence.gc_iupac.fget.__code__.co_filename).resolve() == p.resolve()
+              versions.append(module)
+
+          src = Path('tests/data/chr17.hg19.part.fa')
+          assert (Path('parent')/src).read_bytes() == (Path('candidate')/src).read_bytes()
+          header, fragment = (Path('parent')/src).read_text().splitlines()
+          assert header == '>chr17' and len(fragment) == 40000
+          for label, copies in [('fixture', 1), ('synthetic_repeat', 320)]:
+              text = fragment * copies
+              data = ('>region\n' + ''.join(text[i:i+60] + '\n' for i in range(0, len(text), 60))).encode('ascii')
+              plain = Path(label + '.fa')
+              compressed = Path(label + '.fa.gz')
+              plain.write_bytes(data)
+              with bgzf.BgzfWriter(str(compressed), 'wb') as out:
+                  out.write(data)
+              with compressed.open('rb') as stream:
+                  blocks = sum(1 for b in bgzf.BgzfBlocks(stream) if b[3])
+              print('INPUT',label,len(text),'nt, wrap 60, BGZF data blocks',blocks)
+              if copies > 1:
+                  assert blocks > 100
+              workloads = {}
+              for width,count in [(100,512),(1000,256),(8193,128),(32768,64)]:
+                  rng = random.Random(13081+width)
+                  workloads[width] = rng.sample(range(len(text)-width+1), count)
+              for file in (plain,compressed):
+                  paths = [shutil.copyfile(file,Path(folder)/file) for folder in ('parent','candidate')]
+                  with versions[0].Fasta(str(paths[0])) as old, versions[1].Fasta(str(paths[1])) as new:
+                      records = (old['region'],new['region'])
+                      assert all(len(r)==len(text) for r in records)
+                      for width,offsets in workloads.items():
+                          n = len(offsets)
+                          expected = []
+                          for start in offsets:
+                              window = text[start:start+width]
+                              value = versions[0].Sequence(seq=window).gc_iupac.hex()
+                              expected.append(value)
+                              for rec in records:
+                                  piece = rec[start:start+width]
+                                  assert piece.seq == window and piece.gc_iupac.hex() == value
+                          def scan(record):
+                              return [record[i:i+width].gc_iupac for i in offsets]
+                          for rec in records:
+                              assert list(map(float.hex, scan(rec))) == expected
+                          timings = [[],[]]
+                          for r in range(12):
+                              for i in (r%2,1-r%2):
+                                  start = time.perf_counter()
+                                  actual = scan(records[i])
+                                  dt = time.perf_counter()-start
+                                  assert list(map(float.hex,actual)) == expected
+                                  timings[i].append(dt*1e6/n)
+                          a,b = map(statistics.median,timings)
+                          wins = sum(x>y for x,y in zip(*timings))
+                          print('SAMPLES', file, width, [[round(t,3) for t in values] for values in timings])
+                          print(f'RESULT {file} {width} nt {n} windows {a:.3f} -> {b:.3f} us/window saved {100*(1-b/a):.2f}% faster in {wins}/12 rounds')
+                  print('CONTROL', file, sum(map(len,workloads.values())), 'windows: sequence and float.hex matched')
+          PY
