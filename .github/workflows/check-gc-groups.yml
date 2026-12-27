@@ -1,0 +1,193 @@
+name: Verify gc_iupac grouping for five GC weights
+on:
+  push:
+    branches: ['verify/iupac-five-groups-ac2121f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11','3.12','3.13','3.14','3.15']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fd2aedb8bda61dfc6cfca0fbe6ae155ad23b15ee
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - name: Check commits
+        run: |
+          test "$(git -C current rev-parse HEAD)" = fd2aedb8bda61dfc6cfca0fbe6ae155ad23b15ee
+          test "$(git -C current rev-parse HEAD^)" = ac2121f6143275af897eea166590a094f40b7831
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original ac2121f6143275af897eea166590a094f40b7831
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Install and run sequence tests
+        working-directory: current
+        run: |
+          python -m pip install . pytest numpy
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Verify exact results and compare gc_iupac only
+        working-directory: current
+        run: |
+          python -u - <<'PY'
+          import ast, gc, itertools, platform, random, re, statistics, subprocess, timeit, tracemalloc
+          from pathlib import Path
+          import pyfaidx
+          from pyfaidx import Sequence
+          print("ENV",platform.platform(),platform.python_version(),pyfaidx.__file__)
+          assert Path(pyfaidx.__file__).resolve()==Path("pyfaidx/__init__.py").resolve()
+          source=subprocess.check_output(['git','show','HEAD^:pyfaidx/__init__.py'],text=True)
+          method=next(f for f in ast.walk(ast.parse(source)) if isinstance(f,ast.FunctionDef) and f.name=="gc_iupac")
+          scope={"re":re}
+          exec(compile(ast.Module(body=[method],type_ignores=[]),"parent","exec"),scope)
+          old=scope['gc_iupac'].fget
+          new=Sequence.gc_iupac.fget
+          def outcome(fn,s):
+              try: return fn(s).hex()
+              except ZeroDivisionError as e: return type(e).__name__,str(e)
+          cases=0
+          def check(text):
+              global cases
+              s=Sequence(seq=text)
+              assert outcome(old,s)==outcome(new,s),repr(text[:70])
+              cases+=1
+          alphabet="ACGTMRWSYKVHDBN-"
+          for size in range(4):
+              for codes in itertools.product(alphabet,repeat=size):
+                  check(''.join(codes))
+          for i in range(0x110000):
+              ch=chr(i)
+              if i<256 or any(x in alphabet[:-1] for x in ch.upper()):
+                  check(ch+'NN')
+          print('CONTROL',cases,'short combinations and Unicode cases')
+          for c in range(128):
+              check(100*chr(c)+'ATG')
+          rand=random.Random(931)
+          chars=alphabet+alphabet.lower()+'.*? \n0xUußſé\0\ud800'
+          for j in range(10000):
+              check(''.join(rand.choices(chars,k=rand.randrange(400))))
+          for blocks in [1,2,4,12]:
+              for offset in range(-3,4):
+                  size=8192*blocks+offset
+                  check(''.join(rand.choices(chars,k=size)))
+                  check('-'*size+'sVnHD')
+                  check('a'*(size-2)+'ßſ')
+          print('CONTROL',cases,'total comparisons including 10000 random inputs; float.hex or exception identical')
+          header,chr17=Path('tests/data/chr17.hg19.part.fa').read_text().splitlines()
+          assert header=='>chr17' and len(chr17)==40000
+          for tag,text,n in [('short',chr17[:100],10000),('chr17',chr17,35),('iupac',alphabet[:-1]*40000,2),('gaps','AcgTn-'*100000,2)]:
+              check(text)
+              seq=Sequence(seq=text)
+              funcs={'old':old,'new':new}
+              timings={k:[] for k in funcs}
+              for order in list(itertools.permutations(funcs))*6:
+                  for k in order:
+                      elapsed=timeit.timeit(lambda:funcs[k](seq),number=n)
+                      timings[k].append(elapsed*1e6/n)
+              peaks={}
+              for k,fn in funcs.items():
+                  gc.collect()
+                  tracemalloc.start()
+                  fn(seq)
+                  peaks[k]=tracemalloc.get_traced_memory()[1]
+                  tracemalloc.stop()
+              print('RESULT',tag,len(text),'calls per round',n,'median us',{k:round(statistics.median(v),3) for k,v in timings.items()},'peak bytes',peaks)
+          # Include fetching the entire chromosome fragment on a warm, open FASTA.
+          import tempfile, shutil
+          with tempfile.TemporaryDirectory() as folder:
+              path=shutil.copy('tests/data/chr17.hg19.part.fa',folder)
+              with pyfaidx.Fasta(path) as fa:
+                  def fetch(fn):
+                      return fn(fa['chr17'][:])
+                  assert fetch(old).hex()==fetch(new).hex()==old(Sequence(seq=chr17)).hex()
+                  rows={old:[],new:[]}
+                  for r in range(12):
+                      for fn in ((old,new) if r%2==0 else (new,old)):
+                          rows[fn].append(timeit.timeit(lambda:fetch(fn),number=35)*1e6/35)
+                  print('RESULT warm fetch + GC median us',*[round(statistics.median(rows[f]),3) for f in (old,new)])
+          PY
+      - name: Compare read and GC times in shuffled windows of the included FASTA
+        run: |
+          python -u - <<'PY'
+          import importlib.util, random, timeit, statistics, platform
+          from pathlib import Path
+          print("ENV",platform.platform(),platform.python_version())
+          versions=[]
+          for name in ('original','current'):
+              p=Path(name)/'pyfaidx/__init__.py'
+              spec=importlib.util.spec_from_file_location(name,p)
+              module=importlib.util.module_from_spec(spec)
+              import sys
+              sys.modules[name]=module
+              spec.loader.exec_module(module)
+              assert Path(module.Sequence.gc_iupac.fget.__code__.co_filename).resolve()==p.resolve()
+              versions.append(module)
+          old,new=versions
+          filename=Path('tests/data/chr17.hg19.part.fa')
+          assert (Path('original')/filename).read_bytes()==(Path('current')/filename).read_bytes()
+          header,text=(Path('current')/filename).read_text().splitlines()
+          assert header=='>chr17' and len(text)==40000
+          rng=random.Random(73021)
+          with old.Fasta(str(Path('original')/filename)) as a, new.Fasta(str(Path('current')/filename)) as b:
+              records=[a['chr17'],b['chr17']]
+              for width in (1,20,100,150,1000,8191,8192,8193,16384):
+                  n=512 if width<=1000 else 64
+                  offsets=rng.sample(range(len(text)-width+1),n)
+                  def scan(rec):
+                      return [rec[start:start+width].gc_iupac for start in offsets]
+                  reference=[old.Sequence(seq=text[i:i+width]).gc_iupac.hex() for i in offsets]
+                  for record in records:
+                      assert [v.hex() for v in scan(record)]==reference
+                  samples=[[],[]]
+                  for r in range(12):
+                      for idx in [r%2,1-r%2]:
+                          dt=timeit.timeit(lambda:scan(records[idx]),number=3)
+                          samples[idx].append(dt*1e6/(3*n))
+                  x,y=map(statistics.median,samples)
+                  print('RESULT',width,'nt',n,'windows identical, median us/window including fetch',round(x,4),round(y,4),'time saved %',round(100*(1-y/x),2))
+          PY
+      - uses: actions/checkout@v4
+        if: matrix.python == '3.15'
+        with:
+          repository: mdshw5/acidbio
+          ref: 936f1ac190cf76b013864c35cd4c97a5e1bd7a31
+          persist-credentials: false
+          path: acidbio
+      - name: Compare acidbio BED03 verdicts on identical cases
+        if: matrix.python == '3.15'
+        working-directory: acidbio/bed
+        run: |
+          python -m pip install -r requirements.txt
+          cp config_template.yaml config.yaml
+          for variant in original current; do
+            export PYTHONPATH="$GITHUB_WORKSPACE/$variant"
+            python -c 'import os,pyfaidx,pathlib; assert pathlib.Path(pyfaidx.__file__).resolve()==pathlib.Path(os.environ["PYTHONPATH"])/"pyfaidx/__init__.py"'
+            python bedrunall.py --tool pyfaidx --results-array-file verdicts.bin BED03 "$variant"
+          done
+          cmp original/verdicts.bin current/verdicts.bin
+          cmp original/failed_good.txt current/failed_good.txt
+          cmp original/passed_bad.txt current/passed_bad.txt
+          python - <<'PY'
+          import pickle
+          with open('current/verdicts.bin','rb') as f:
+              correct, rows, names=pickle.load(f)
+          assert names==['pyfaidx faidx'] and len(rows)==1
+          good,bad=rows[0][:rows[0].index(0.5)],rows[0][rows[0].index(0.5)+1:]
+          assert good and bad and sum(good)>0 and sum(good)+sum(bad)==correct[0]
+          print('CONTROL BED03 results identical. Expected verdicts on valid',sum(good),'of',len(good),'and invalid',sum(bad),'of',len(bad))
+          PY
+      - name: Run complete upstream pytest suite
+        if: matrix.python == '3.12'
+        working-directory: current
+        run: |
+          python -m pip install -r dev-requirements.txt pysam
+          python tests/data/download_gene_fasta.py
+          python -m pytest -q tests
