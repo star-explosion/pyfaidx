@@ -1,0 +1,104 @@
+name: Compare indexed chr22 reads and weighted GC in fresh processes
+on:
+  push:
+    branches: ['verify/iupac-chr22-75caec7']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 75caec79d98165589aa433408b4b8ce860257792
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check revisions and install package metadata
+        run: |
+          test "$(git -C current rev-parse HEAD)" = 75caec79d98165589aa433408b4b8ce860257792
+          test "$(git -C current rev-parse HEAD^)" = faf47462918177234dddae683726019fa48263dc
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original HEAD^
+          python -m pip install ./current
+      - name: Index the unmodified nf-core hg38 chr22 FASTA and compute a reference value
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          python - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import platform
+          import original.pyfaidx as before
+          p = Path('hg38.chr22.fasta')
+          print("CPU", next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          print("ENV",platform.python_version(), platform.platform())
+          counts=Counter()
+          with p.open() as f:
+              key = next(f).split()[0][1:]
+              for line in f:
+                  counts.update(line.strip().upper())
+          print('INPUT',key,counts.total(),counts)
+          assert counts.total()==50818468 and set(counts)<=set('ACGTN')
+          expected=(counts['G']+counts['C']+counts['N']/2)/counts.total()
+          with before.Fasta(str(p)) as db:
+              assert list(db.keys())==[key] and len(db[key])==counts.total()
+          Path('reference.txt').write_text(key+' '+expected.hex())
+          print('CHECK reference',expected.hex())
+          PY
+      - name: Measure open, read, weighted GC and close with a prebuilt index
+        run: |
+          cat > run.py <<'PY'
+          import sys, time, tracemalloc, resource, json, importlib
+          from pathlib import Path
+          checkout,mode=sys.argv[1:]
+          lib=importlib.import_module(checkout+'.pyfaidx')
+          assert Path(lib.__file__).samefile(checkout+'/pyfaidx/__init__.py')
+          key,ref=Path('reference.txt').read_text().split()
+          index=Path('hg38.chr22.fasta.fai')
+          stamp=index.stat().st_mtime_ns
+          clock=time.perf_counter_ns
+          rss=lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
+          start=clock()
+          with lib.Fasta('hg38.chr22.fasta',rebuild=False) as db:
+              seq=db[key][:]
+              assert len(seq)==50818468 and type(seq.seq) is str
+              loaded=rss()
+              if mode=='alloc':
+                  tracemalloc.start()
+              t=clock()
+              x=seq.gc_iupac if mode!='fetch' else None
+              after=clock()
+              peak=tracemalloc.get_traced_memory()[1] if mode=='alloc' else 0
+          end=clock()
+          high=rss()
+          assert index.stat().st_mtime_ns==stamp
+          if mode!='fetch':
+              assert x.hex()==ref
+          print(json.dumps(dict(total_ms=(end-start)/1e6,gc_ms=(after-t)/1e6,read_hwm=loaded,process_hwm=high,alloc_bytes=peak)))
+          PY
+          python -u - <<'PY'
+          from statistics import median
+          from subprocess import check_output
+          import sys,json
+          pair=('original','current')
+          def run(v,mode):
+              return json.loads(check_output([sys.executable,'run.py',v,mode],text=True))
+          for mode,n in [('fetch',4),('timed',10),('alloc',2)]:
+              data={v:[] for v in pair}
+              for i in range(-1,n):
+                  for v in (pair if i%2==0 else pair[::-1]):
+                      r=run(v,mode)
+                      print('TRIAL',mode,i,v,r)
+                      if i>=0: data[v].append(r)
+              for v,rows in data.items():
+                  m={k:round(median(row[k] for row in rows),4) for k in rows[0]}
+                  print('RESULT',mode,v,len(rows),m)
+              if mode=='timed':
+                  print("CHECK faster in",sum(a['total_ms']>b['total_ms'] for a,b in zip(*data.values())),"of",n,"paired reads")
+          print("MATCH 28 GC values including warmups, all equal to the independent reference")
+          PY
