@@ -1,0 +1,446 @@
+name: Check filtered IUPAC counts, memory use and FASTA windows
+on:
+  push:
+    branches: ['verify/gc-filtered-weights-323d929']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11','3.12','3.13','3.14','3.15']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e1a71dfd4f2f4be5bbd81534e57f9ea1b2d9473e
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - name: Check commits
+        run: |
+          test "$(git -C current rev-parse HEAD)" = e1a71dfd4f2f4be5bbd81534e57f9ea1b2d9473e
+          test "$(git -C current rev-parse HEAD^)" = ac2121f6143275af897eea166590a094f40b7831
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original ac2121f6143275af897eea166590a094f40b7831
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Install and run sequence tests
+        working-directory: current
+        run: |
+          python -m pip install . pytest numpy
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Verify exact results and compare gc_iupac only
+        working-directory: current
+        run: |
+          python -u - <<'PY'
+          import ast, gc, itertools, platform, random, re, statistics, subprocess, timeit, tracemalloc
+          from pathlib import Path
+          import pyfaidx
+          from pyfaidx import Sequence
+          print("ENV",platform.platform(),platform.python_version(),pyfaidx.__file__)
+          assert Path(pyfaidx.__file__).resolve()==Path("pyfaidx/__init__.py").resolve()
+          source=subprocess.check_output(['git','show','HEAD^:pyfaidx/__init__.py'],text=True)
+          method=next(f for f in ast.walk(ast.parse(source)) if isinstance(f,ast.FunctionDef) and f.name=="gc_iupac")
+          scope={"re":re}
+          exec(compile(ast.Module(body=[method],type_ignores=[]),"parent","exec"),scope)
+          old=scope['gc_iupac'].fget
+          new=Sequence.gc_iupac.fget
+          def outcome(fn,s):
+              try: return fn(s).hex()
+              except ZeroDivisionError as e: return type(e).__name__,str(e)
+          cases=0
+          def check(text):
+              global cases
+              s=Sequence(seq=text)
+              assert outcome(old,s)==outcome(new,s),repr(text[:70])
+              cases+=1
+          alphabet="ACGTMRWSYKVHDBN-"
+          for size in range(4):
+              for codes in itertools.product(alphabet,repeat=size):
+                  check(''.join(codes))
+          for i in range(0x110000):
+              ch=chr(i)
+              if i<256 or any(x in alphabet[:-1] for x in ch.upper()):
+                  check(ch+'NN')
+          print('CONTROL',cases,'short combinations and Unicode cases')
+          for c in range(128):
+              check(100*chr(c)+'ATG')
+          rand=random.Random(931)
+          chars=alphabet+alphabet.lower()+'.*? \n0xUußſé\0\ud800'
+          for j in range(10000):
+              check(''.join(rand.choices(chars,k=rand.randrange(400))))
+          for blocks in [1,2,4,12]:
+              for offset in range(-3,4):
+                  size=8192*blocks+offset
+                  check(''.join(rand.choices(chars,k=size)))
+                  check('-'*size+'sVnHD')
+                  check('a'*(size-2)+'ßſ')
+          print('CONTROL',cases,'total comparisons including 10000 random inputs; float.hex or exception identical')
+          header,chr17=Path('tests/data/chr17.hg19.part.fa').read_text().splitlines()
+          assert header=='>chr17' and len(chr17)==40000
+          for tag,text,n in [('short',chr17[:100],10000),('chr17',chr17,35),('iupac',alphabet[:-1]*40000,2),('gaps','AcgTn-'*100000,2)]:
+              check(text)
+              seq=Sequence(seq=text)
+              funcs={'old':old,'new':new}
+              timings={k:[] for k in funcs}
+              for order in list(itertools.permutations(funcs))*6:
+                  for k in order:
+                      elapsed=timeit.timeit(lambda:funcs[k](seq),number=n)
+                      timings[k].append(elapsed*1e6/n)
+              peaks={}
+              for k,fn in funcs.items():
+                  gc.collect()
+                  tracemalloc.start()
+                  fn(seq)
+                  peaks[k]=tracemalloc.get_traced_memory()[1]
+                  tracemalloc.stop()
+              print('RESULT',tag,len(text),'calls per round',n,'median us',{k:round(statistics.median(v),3) for k,v in timings.items()},'peak bytes',peaks)
+          # Include fetching the entire chromosome fragment on a warm, open FASTA.
+          import tempfile, shutil
+          with tempfile.TemporaryDirectory() as folder:
+              path=shutil.copy('tests/data/chr17.hg19.part.fa',folder)
+              with pyfaidx.Fasta(path) as fa:
+                  def fetch(fn):
+                      return fn(fa['chr17'][:])
+                  assert fetch(old).hex()==fetch(new).hex()==old(Sequence(seq=chr17)).hex()
+                  rows={old:[],new:[]}
+                  for r in range(12):
+                      for fn in ((old,new) if r%2==0 else (new,old)):
+                          rows[fn].append(timeit.timeit(lambda:fetch(fn),number=35)*1e6/35)
+                  print('RESULT warm fetch + GC median us',*[round(statistics.median(rows[f]),3) for f in (old,new)])
+          PY
+      - name: Compare read and GC times in shuffled windows of the included FASTA
+        run: |
+          python -u - <<'PY'
+          import importlib.util, random, timeit, statistics, platform
+          from pathlib import Path
+          print("ENV",platform.platform(),platform.python_version())
+          versions=[]
+          for name in ('original','current'):
+              p=Path(name)/'pyfaidx/__init__.py'
+              spec=importlib.util.spec_from_file_location(name,p)
+              module=importlib.util.module_from_spec(spec)
+              import sys
+              sys.modules[name]=module
+              spec.loader.exec_module(module)
+              assert Path(module.Sequence.gc_iupac.fget.__code__.co_filename).resolve()==p.resolve()
+              versions.append(module)
+          old,new=versions
+          filename=Path('tests/data/chr17.hg19.part.fa')
+          assert (Path('original')/filename).read_bytes()==(Path('current')/filename).read_bytes()
+          header,text=(Path('current')/filename).read_text().splitlines()
+          assert header=='>chr17' and len(text)==40000
+          rng=random.Random(73021)
+          with old.Fasta(str(Path('original')/filename)) as a, new.Fasta(str(Path('current')/filename)) as b:
+              records=[a['chr17'],b['chr17']]
+              for width in (1,20,100,150,1000,8191,8192,8193,16384):
+                  n=512 if width<=1000 else 64
+                  offsets=rng.sample(range(len(text)-width+1),n)
+                  def scan(rec):
+                      return [rec[start:start+width].gc_iupac for start in offsets]
+                  reference=[old.Sequence(seq=text[i:i+width]).gc_iupac.hex() for i in offsets]
+                  for record in records:
+                      assert [v.hex() for v in scan(record)]==reference
+                  samples=[[],[]]
+                  for r in range(12):
+                      for idx in [r%2,1-r%2]:
+                          dt=timeit.timeit(lambda:scan(records[idx]),number=3)
+                          samples[idx].append(dt*1e6/(3*n))
+                  x,y=map(statistics.median,samples)
+                  print('RESULT',width,'nt',n,'windows identical, median us/window including fetch',round(x,4),round(y,4),'time saved %',round(100*(1-y/x),2))
+          PY
+      - uses: actions/checkout@v4
+        if: matrix.python == '3.15'
+        with:
+          repository: mdshw5/acidbio
+          ref: 936f1ac190cf76b013864c35cd4c97a5e1bd7a31
+          persist-credentials: false
+          path: acidbio
+      - name: Compare acidbio BED03 verdicts on identical cases
+        if: matrix.python == '3.15'
+        working-directory: acidbio/bed
+        run: |
+          python -m pip install -r requirements.txt
+          cp config_template.yaml config.yaml
+          for variant in original current; do
+            export PYTHONPATH="$GITHUB_WORKSPACE/$variant"
+            python -c 'import os,pyfaidx,pathlib; assert pathlib.Path(pyfaidx.__file__).resolve()==pathlib.Path(os.environ["PYTHONPATH"])/"pyfaidx/__init__.py"'
+            python bedrunall.py --tool pyfaidx --results-array-file verdicts.bin BED03 "$variant"
+          done
+          cmp original/verdicts.bin current/verdicts.bin
+          cmp original/failed_good.txt current/failed_good.txt
+          cmp original/passed_bad.txt current/passed_bad.txt
+          python - <<'PY'
+          import pickle
+          with open('current/verdicts.bin','rb') as f:
+              correct, rows, names=pickle.load(f)
+          assert names==['pyfaidx faidx'] and len(rows)==1
+          good,bad=rows[0][:rows[0].index(0.5)],rows[0][rows[0].index(0.5)+1:]
+          assert good and bad and sum(good)>0 and sum(good)+sum(bad)==correct[0]
+          print('CONTROL BED03 results identical. Expected verdicts on valid',sum(good),'of',len(good),'and invalid',sum(bad),'of',len(bad))
+          PY
+      - name: Run complete upstream pytest suite
+        if: matrix.python == '3.12'
+        working-directory: current
+        run: |
+          python -m pip install -r dev-requirements.txt pysam
+          python tests/data/download_gene_fasta.py
+          python -m pytest -q tests
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            py: "3.14"
+          - os: macos-15-intel
+            py: "3.15"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 9
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e1a71dfd4f2f4be5bbd81534e57f9ea1b2d9473e
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Verify commits and run sequence tests under coverage
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = "e1a71dfd4f2f4be5bbd81534e57f9ea1b2d9473e"
+          test "$(git rev-parse HEAD^)" = "ac2121f6143275af897eea166590a094f40b7831"
+          python -m pip install . coverage pytest numpy
+          python -m coverage run --source=pyfaidx -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+          python -m coverage json -o coverage.json
+      - name: Compare results on text, Unicode boundaries and string subclasses
+        run: |
+          python -u - <<'PY'
+          import ast, itertools, json, platform, re, subprocess
+          from pathlib import Path
+          import numpy as np
+          import pyfaidx
+          from pyfaidx import Sequence
+          path=Path("pyfaidx/__init__.py")
+          assert Path(pyfaidx.__file__).resolve()==path.resolve()
+          print("ENV",platform.platform(),platform.machine(),platform.python_version(),np.__version__)
+          parent=subprocess.check_output(['git','show','HEAD^:pyfaidx/__init__.py'],text=True,encoding="utf8")
+          fn=next(n for n in ast.walk(ast.parse(parent)) if isinstance(n,ast.FunctionDef) and n.name=="gc_iupac")
+          scope={"re":re}
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),"parent","exec"),scope)
+          old=scope['gc_iupac'].fget
+          new=Sequence.gc_iupac.fget
+          current=next(n for n in ast.walk(ast.parse(path.read_text(encoding="utf8"))) if isinstance(n,ast.FunctionDef) and n.name=="gc_iupac")
+          ranges=set(range(current.body[1].lineno,current.end_lineno+1))
+          files=json.loads(Path("coverage.json").read_text())['files']
+          data=next(v for k,v in files.items() if Path(k).resolve()==path.resolve())
+          covered=ranges.intersection(data['executed_lines'])
+          missed=ranges.intersection(data['missing_lines'])
+          print('RESULT gc_iupac executable lines covered by sequence tests',len(covered),'missing',sorted(missed))
+          assert covered and not missed
+          def outcome(fn,s):
+              try: return fn(s).hex()
+              except ZeroDivisionError as exc: return type(exc).__name__,str(exc)
+          class Text(str): pass
+          cases=0
+          for typ,n,tail in itertools.product([str,Text,np.str_],[0,1,2,8190,8191,8192,8193,16383,16384,16385,65536],['','-','X?!','g','aTWs','bVnhD','\u00df\u017f','\u00b5\t\n','\u03a3\U0001f424A']):
+              for fill in ('-','A','aCGtWnsykvhdbmr'):
+                  text=typ((fill*(n//len(fill)+1))[:n]+tail)
+                  seq=Sequence(seq=text)
+                  assert outcome(old,seq)==outcome(new,seq),(typ,n,repr(tail),fill)
+                  cases+=1
+          print('RESULT',cases,'matching float.hex values or exceptions on str, inherited str, numpy.str_')
+          # Detect whether custom string method overrides still participate.
+          class CustomUpper(str):
+              def upper(self):
+                  return super().upper().replace("Z","C")
+          class CustomSlice(str):
+              def __getitem__(self,key):
+                  return super().__getitem__(key).replace("Z","C")
+          for cls in (CustomUpper,CustomSlice):
+              s=Sequence(seq=cls("AZ"))
+              assert outcome(old,s)==outcome(new,s),cls.__name__
+              print("CONTROL",cls.__name__,"parent",outcome(old,s),"candidate",outcome(new,s))
+          PY
+  memory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.15']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e1a71dfd4f2f4be5bbd81534e57f9ea1b2d9473e
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - name: Check commits
+        run: |
+          test "$(git -C current rev-parse HEAD)" = e1a71dfd4f2f4be5bbd81534e57f9ea1b2d9473e
+          test "$(git -C current rev-parse HEAD^)" = ac2121f6143275af897eea166590a094f40b7831
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original ac2121f6143275af897eea166590a094f40b7831
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Install and run sequence tests
+        working-directory: current
+        run: |
+          python -m pip install . pytest numpy
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Read VmHWM in each serial worker before and after the property call
+        working-directory: current
+        run: |
+          python -u - <<'PY'
+          import json, os, platform, statistics, subprocess, sys
+          from pathlib import Path
+          print("ENV",platform.platform(),platform.python_version())
+          worker="""
+          from pathlib import Path
+          import pyfaidx, time, sys, gc, json
+          def hwm():
+              with open('/proc/self/status') as stream:
+                  return int(next(row for row in stream if row.startswith('VmHWM:')).split()[1])
+          from pyfaidx import Sequence
+          assert Path(pyfaidx.__file__).resolve()==Path("pyfaidx/__init__.py").resolve()
+          tag=sys.argv[1]
+          fragment=Path('tests/data/chr17.hg19.part.fa').read_text().splitlines()[1]
+          text={'repeat':lambda:fragment*320,'mixed':lambda:'AcgTn-'*2133333+'AC','ambiguous':lambda:'SCGBVMRYKNHDATW'*853333+'ACGTN','sparse_unicode':lambda:('A'*8191+'ſ')*1562+'A'*4096}[tag]()
+          assert len(text)==12800000
+          seq=Sequence(seq=text)
+          gc.collect()
+          baseline=hwm()
+          start=time.perf_counter()
+          result=seq.gc_iupac
+          elapsed=time.perf_counter()-start
+          peak=hwm()
+          print(json.dumps([result.hex(),elapsed*1000,baseline/1024,peak/1024]))
+          """
+          for label in ('repeat','mixed','ambiguous','sparse_unicode'):
+              samples={mode:[] for mode in ('original','current')}
+              expected=None
+              for i in range(7):
+                  order=list(samples)
+                  if i%2==0:order.reverse()
+                  for mode in order:
+                      result,ms,initial,rss=json.loads(subprocess.check_output([sys.executable,'-B','-c',worker,label],cwd=Path('..')/mode,text=True))
+                      if expected is None:expected=result
+                      assert result==expected
+                      if i:samples[mode].append((ms,initial,rss))
+              for mode,rows in samples.items():
+                  print('RESULT',label,mode,'median ms, pre-call VmHWM MiB, final VmHWM MiB',*[round(statistics.median(x),3) for x in zip(*rows)],'ms range',round(min(x[0] for x in rows),2),round(max(x[0] for x in rows),2),flush=True)
+          print('CONTROL 56 independent processes, exact same float per input')
+          PY
+  read:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e1a71dfd4f2f4be5bbd81534e57f9ea1b2d9473e
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check revisions and install dependencies
+        run: |
+          set -eu
+          git -C candidate log -2 --format=%H
+          test "$(git -C candidate rev-parse HEAD)" = e1a71dfd4f2f4be5bbd81534e57f9ea1b2d9473e
+          test "$(git -C candidate rev-parse HEAD^)" = ac2121f6143275af897eea166590a094f40b7831
+          git -C candidate diff --check HEAD^ HEAD
+          git -C candidate worktree add --detach ../parent ac2121f6143275af897eea166590a094f40b7831
+          test "$(git -C parent rev-parse HEAD)" = ac2121f6143275af897eea166590a094f40b7831
+          python -m pip install ./candidate biopython
+      - name: Time indexed slicing and GC calculation on identical windows
+        run: |
+          python -u - <<'PY'
+          import importlib.util
+          import platform
+          import random
+          import shutil
+          import statistics
+          import sys
+          import time
+          from pathlib import Path
+          from Bio import bgzf, __version__ as bioversion
+
+          print('ENV', platform.platform(), platform.python_version(), 'biopython', bioversion)
+          versions = []
+          for name in ('parent', 'candidate'):
+              p = Path(name) / 'pyfaidx/__init__.py'
+              spec = importlib.util.spec_from_file_location(name, p)
+              module = importlib.util.module_from_spec(spec)
+              sys.modules[name] = module
+              spec.loader.exec_module(module)
+              assert Path(module.Sequence.gc_iupac.fget.__code__.co_filename).resolve() == p.resolve()
+              versions.append(module)
+
+          src = Path('tests/data/chr17.hg19.part.fa')
+          assert (Path('parent')/src).read_bytes() == (Path('candidate')/src).read_bytes()
+          header, fragment = (Path('parent')/src).read_text().splitlines()
+          assert header == '>chr17' and len(fragment) == 40000
+          for label, copies in [('fixture', 1), ('synthetic_repeat', 320)]:
+              text = fragment * copies
+              data = ('>region\n' + ''.join(text[i:i+60] + '\n' for i in range(0, len(text), 60))).encode('ascii')
+              plain = Path(label + '.fa')
+              compressed = Path(label + '.fa.gz')
+              plain.write_bytes(data)
+              with bgzf.BgzfWriter(str(compressed), 'wb') as out:
+                  out.write(data)
+              with compressed.open('rb') as stream:
+                  blocks = sum(1 for b in bgzf.BgzfBlocks(stream) if b[3])
+              print('INPUT',label,len(text),'nt, wrap 60, BGZF data blocks',blocks)
+              if copies > 1:
+                  assert blocks > 100
+              workloads = {}
+              for width,count in [(100,512),(1000,256),(8193,128),(32768,64)]:
+                  rng = random.Random(13081+width)
+                  workloads[width] = rng.sample(range(len(text)-width+1), count)
+              for file in (plain,compressed):
+                  paths = [shutil.copyfile(file,Path(folder)/file) for folder in ('parent','candidate')]
+                  with versions[0].Fasta(str(paths[0])) as old, versions[1].Fasta(str(paths[1])) as new:
+                      records = (old['region'],new['region'])
+                      assert all(len(r)==len(text) for r in records)
+                      for width,offsets in workloads.items():
+                          n = len(offsets)
+                          expected = []
+                          for start in offsets:
+                              window = text[start:start+width]
+                              value = versions[0].Sequence(seq=window).gc_iupac.hex()
+                              expected.append(value)
+                              for rec in records:
+                                  piece = rec[start:start+width]
+                                  assert piece.seq == window and piece.gc_iupac.hex() == value
+                          def scan(record):
+                              return [record[i:i+width].gc_iupac for i in offsets]
+                          for rec in records:
+                              assert list(map(float.hex, scan(rec))) == expected
+                          timings = [[],[]]
+                          for r in range(12):
+                              for i in (r%2,1-r%2):
+                                  start = time.perf_counter()
+                                  actual = scan(records[i])
+                                  dt = time.perf_counter()-start
+                                  assert list(map(float.hex,actual)) == expected
+                                  timings[i].append(dt*1e6/n)
+                          a,b = map(statistics.median,timings)
+                          wins = sum(x>y for x,y in zip(*timings))
+                          print('SAMPLES', file, width, [[round(t,3) for t in values] for values in timings])
+                          print(f'RESULT {file} {width} nt {n} windows {a:.3f} -> {b:.3f} us/window saved {100*(1-b/a):.2f}% faster in {wins}/12 rounds')
+                  print('CONTROL', file, sum(map(len,workloads.values())), 'windows: sequence and float.hex matched')
+          PY
