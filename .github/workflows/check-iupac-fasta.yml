@@ -1,0 +1,91 @@
+name: Compare weighted GC across public FASTA examples
+on:
+  push:
+    branches: ['verify/iupac-public-fasta-75caec7']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 75caec79d98165589aa433408b4b8ce860257792
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check parent and install package metadata
+        run: |
+          test "$(git -C current rev-parse HEAD)" = 75caec79d98165589aa433408b4b8ce860257792
+          test "$(git -C current rev-parse HEAD^)" = faf47462918177234dddae683726019fa48263dc
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original HEAD^
+          python -m pip install ./current
+      - name: Read pinned FASTA data without edits
+        run: |
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biopython/biopython/a8186738bec5b9ef488a0e2b014f45f231c270a9/Doc/examples/ls_orchid.fasta -o orchid.fa
+          for f in birds gusanos16S.mafft channa; do
+            curl --retry 3 -fsSL "https://raw.githubusercontent.com/ddarriba/modeltest/1066356b984100897b8bd38ac771c5c950984c01/example-data/dna/$f.fas" -o "$f.fa"
+          done
+      - name: Compare each value and time indexed FASTA reads with gc_iupac
+        run: |
+          python -u - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import math, platform, statistics, timeit
+          import original.pyfaidx as before
+          import current.pyfaidx as after
+          for module, source in [(before,'original'),(after,'current')]:
+              print('ENV', platform.python_version(), module.__file__)
+              assert Path(module.__file__).samefile(source+'/pyfaidx/__init__.py')
+          print('CPU',next(s for s in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in s))
+          concrete=dict(A='A',T='T',G='G',C='C',M='AC',R='AG',W='AT',S='CG',Y='CT',K='GT',
+                        V='ACG',H='ACT',D='AGT',B='CGT',N='ACGT')
+          sixths={c:6*sum(b in 'GC' for b in bases)//len(bases) for c,bases in concrete.items()}
+          for name, expected_size in [('orchid',None),('gusanos16S.mafft',22540),('birds',128572),('channa',1119546)]:
+              path=Path(name+'.fa')
+              if expected_size is not None:
+                  assert path.stat().st_size == expected_size
+              records=[''.join(record.splitlines()[1:]) for record in path.read_text('ascii').split('>')[1:]]
+              counts=Counter(''.join(records).upper())
+              print('INPUT', name, len(records), sum(counts.values()), min(map(len,records)), max(map(len,records)), dict(counts))
+              if name=='orchid':
+                  assert len(records)==94 and counts['N']==541
+              if name=='gusanos16S.mafft':
+                  assert counts['Y']==176 and counts['-']==907
+              reference=[]
+              for record in records:
+                  bases=Counter(record.upper())
+                  numer=sum(w*bases[c] for c,w in sixths.items())
+                  denom=sum(bases[c] for c in sixths)
+                  reference.append(numer / (6*denom))
+              def scan(db):
+                  return [db[key][:].gc_iupac for key in db.keys()]
+              def reopen(mod):
+                  with mod.Fasta(str(path)) as db:
+                      return scan(db)
+              with before.Fasta(str(path)) as old, after.Fasta(str(path)) as new:
+                  for db in (old,new):
+                      assert [db[k][:].seq for k in db.keys()]==records
+                  values=scan(old)
+                  assert len(values)==len(reference)
+                  assert all(math.isclose(a,b,rel_tol=0,abs_tol=3e-16) for a,b in zip(values,reference))
+                  print('CHECK', name, len(values), max(abs(a-b) for a,b in zip(values,reference)))
+                  for label,fn,args in [('open-index-and-read',reopen,(before,after)),('already-open',scan,(old,new))]:
+                      expected=list(map(float.hex,values))
+                      assert all(list(map(float.hex,fn(x)))==expected for x in args)
+                      timers=[timeit.Timer(lambda x=x:fn(x)) for x in args]
+                      samples=[[],[]]
+                      reps=max(2,min(32,1500000//sum(counts.values())))
+                      for i in range(16):
+                          for j in (i%2,1-i%2):
+                              samples[j].append(1000*timers[j].timeit(number=reps)/reps)
+                      for x in args:
+                          assert list(map(float.hex,fn(x)))==expected
+                      a,b=map(statistics.median,samples)
+                      print('RESULT',name,label,reps,'per round ms/pass',round(a,5),round(b,5),'ratio',round(a/b,4),'wins',sum(x>y for x,y in zip(*samples)),'of 16')
+          PY
