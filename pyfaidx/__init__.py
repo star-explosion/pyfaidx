@@ -35,6 +35,10 @@ except ImportError:
 __version__ = version("pyfaidx")
 
 _NON_ACGT = bytes(i for i in range(128) if i not in b'ACGT')
+# Discard non-IUPAC characters and group the rest by GC weight.
+_IUPAC_GC = dict.fromkeys(range(128))
+_IUPAC_GC.update(str.maketrans('SCG' 'BV' 'MRYKN' 'HD' 'ATW',
+                               'GGG' 'BB' 'NNNNN' 'HH' 'AAA'))
 dna_bases = re.compile(r'([ACTGNactgnYRWSKMDVHBXyrwskmdvhbx]+)')
 
 class KeyFunctionError(ValueError):
@@ -329,12 +333,29 @@ class Sequence(object):
         >>> y == 0.39
         True
         """
-        trimSeq = re.sub(r'[^ACGTMRWSYKVHDBN]', '', self.seq.upper())
-        gc = sum(trimSeq.count(i) for i in 'SCG')
-        gc += sum(trimSeq.count(i) for i in 'BV') * (2 / 3)
-        gc += sum(trimSeq.count(i) for i in 'MRYKN') * 0.5
-        gc += sum(trimSeq.count(i) for i in 'HD') / 3
-        return gc / len(trimSeq)
+        # Count in blocks to avoid making copies of a whole chromosome.
+        block_size = 8192
+        seq = self.seq
+        if type(seq) is str and len(seq) > block_size:
+            blocks = (seq[i:i + block_size].upper()
+                      for i in range(0, len(seq), block_size))
+        else:
+            # A str subclass can override upper() or slicing.
+            blocks = (seq.upper(),)
+
+        full = two_thirds = half = one_third = total = 0
+        for block in blocks:
+            # Uppercasing can turn non-ASCII characters into IUPAC codes.
+            if not str.isascii(block):
+                block = str.encode(block, 'ascii', 'ignore').decode('ascii')
+            bases = str.translate(block, _IUPAC_GC)
+            full += bases.count('G')
+            two_thirds += bases.count('B')
+            half += bases.count('N')
+            one_third += bases.count('H')
+            # A, T and W contribute only to the denominator.
+            total += len(bases)
+        return (full + two_thirds * (2 / 3) + half * 0.5 + one_third / 3) / total
 
 
 class IndexRecord(
