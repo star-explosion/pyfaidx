@@ -1,0 +1,86 @@
+name: Check GC weights and unit coverage across platforms
+on:
+  push:
+    branches: ['verify/iupac-platforms-d0d6d4e']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            py: "3.14"
+          - os: macos-15-intel
+            py: "3.15"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 9
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d0d6d4e66f692c6a73eb7e49ee75dad86c34ee2e
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Verify commits and run sequence tests under coverage
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = "d0d6d4e66f692c6a73eb7e49ee75dad86c34ee2e"
+          test "$(git rev-parse HEAD^)" = "ac2121f6143275af897eea166590a094f40b7831"
+          python -m pip install . coverage pytest numpy
+          python -m coverage run --source=pyfaidx -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+          python -m coverage json -o coverage.json
+      - name: Compare results on text, Unicode boundaries and string subclasses
+        run: |
+          python -u - <<'PY'
+          import ast, itertools, json, platform, re, subprocess
+          from pathlib import Path
+          import numpy as np
+          import pyfaidx
+          from pyfaidx import Sequence
+          path=Path("pyfaidx/__init__.py")
+          assert Path(pyfaidx.__file__).resolve()==path.resolve()
+          print("ENV",platform.platform(),platform.machine(),platform.python_version(),np.__version__)
+          parent=subprocess.check_output(['git','show','HEAD^:pyfaidx/__init__.py'],text=True,encoding="utf8")
+          fn=next(n for n in ast.walk(ast.parse(parent)) if isinstance(n,ast.FunctionDef) and n.name=="gc_iupac")
+          scope={"re":re}
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),"parent","exec"),scope)
+          old=scope['gc_iupac'].fget
+          new=Sequence.gc_iupac.fget
+          current=next(n for n in ast.walk(ast.parse(path.read_text(encoding="utf8"))) if isinstance(n,ast.FunctionDef) and n.name=="gc_iupac")
+          ranges=set(range(current.body[1].lineno,current.end_lineno+1))
+          files=json.loads(Path("coverage.json").read_text())['files']
+          data=next(v for k,v in files.items() if Path(k).resolve()==path.resolve())
+          covered=ranges.intersection(data['executed_lines'])
+          missed=ranges.intersection(data['missing_lines'])
+          print('RESULT gc_iupac executable lines covered by sequence tests',len(covered),'missing',sorted(missed))
+          assert covered and not missed
+          def outcome(fn,s):
+              try: return fn(s).hex()
+              except ZeroDivisionError as exc: return type(exc).__name__,str(exc)
+          class Text(str): pass
+          cases=0
+          for typ,n,tail in itertools.product([str,Text,np.str_],[0,1,2,8190,8191,8192,8193,16383,16384,16385,65536],['','-','X?!','g','aTWs','bVnhD','\u00df\u017f','\u00b5\t\n','\u03a3\U0001f424A']):
+              for fill in ('-','A','aCGtWnsykvhdbmr'):
+                  text=typ((fill*(n//len(fill)+1))[:n]+tail)
+                  seq=Sequence(seq=text)
+                  assert outcome(old,seq)==outcome(new,seq),(typ,n,repr(tail),fill)
+                  cases+=1
+          print('RESULT',cases,'matching float.hex values or exceptions on str, inherited str, numpy.str_')
+          # Detect whether custom string method overrides still participate.
+          class CustomUpper(str):
+              def upper(self):
+                  return super().upper().replace("Z","C")
+          class CustomSlice(str):
+              def __getitem__(self,key):
+                  return super().__getitem__(key).replace("Z","C")
+          for cls in (CustomUpper,CustomSlice):
+              s=Sequence(seq=cls("AZ"))
+              print("CONTROL",cls.__name__,"parent",outcome(old,s),"candidate",outcome(new,s))
+          PY
