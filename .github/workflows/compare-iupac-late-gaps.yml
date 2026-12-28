@@ -1,0 +1,204 @@
+name: Compare weighted GC with gap removal conditional on mixed blocks
+on:
+  push:
+    branches: ['verify/iupac-late-gap-f52f428']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ${{ matrix.python == '3.7' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.15','pypy3.11']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f52f428be4fdb3adf2ef64985a043a71798351bf
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - name: Check commits
+        run: |
+          test "$(git -C current rev-parse HEAD)" = f52f428be4fdb3adf2ef64985a043a71798351bf
+          test "$(git -C current rev-parse HEAD^)" = e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Install and run sequence tests
+        working-directory: current
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pytest
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Read pinned FASTA data without edits
+        run: |
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biopython/biopython/a8186738bec5b9ef488a0e2b014f45f231c270a9/Doc/examples/ls_orchid.fasta -o orchid.fa
+          for f in birds gusanos16S.mafft channa; do
+            curl --retry 3 -fsSL "https://raw.githubusercontent.com/ddarriba/modeltest/1066356b984100897b8bd38ac771c5c950984c01/example-data/dna/$f.fas" -o "$f.fa"
+          done
+      - name: Compare the same weighted-GC calculations on supported interpreters
+        run: |
+          python -u - <<'PY'
+          import importlib.util, random, timeit, statistics, sys, platform, itertools
+          from pathlib import Path
+          print("ENV",platform.python_implementation(),sys.version.splitlines()[0])
+          import shutil
+          src=Path('current/pyfaidx/__init__.py').read_text()
+          key="if start < len(block) and block[start] == '-':"
+          assert src.count(key)==1
+          mixed=src.replace(key,"if start < len(block) and '-' in block:")
+          strip=src.replace(key,"if start < len(block):")
+          for name,code in [('mixed',mixed),('strip',strip)]:
+              dest=Path(name)/'pyfaidx'
+              shutil.copytree('current/pyfaidx',dest,ignore=shutil.ignore_patterns('__pycache__'))
+              (dest/'__init__.py').write_text(code)
+          print('ORDER master current mixed strip')
+          modules=[]
+          for name in ('original','current','mixed','strip'):
+              path=Path(name)/'pyfaidx/__init__.py'
+              spec=importlib.util.spec_from_file_location(name,path)
+              module=importlib.util.module_from_spec(spec)
+              sys.modules[name]=module
+              spec.loader.exec_module(module)
+              assert Path(module.Sequence.gc_iupac.fget.__code__.co_filename).samefile(path)
+              modules.append(module)
+          def result(module,text):
+              try:
+                  return module.Sequence(seq=text).gc_iupac.hex()
+              except Exception as error:
+                  return type(error).__name__,str(error)
+          def compare(s):
+              x,y,z,w=(result(m,s) for m in modules)
+              assert x==y==z==w,(repr(s[:30]),x,y,z,w)
+          codes='ACGTMRWSYKVHDBN-'
+          cases=0
+          for n in range(4):
+              for parts in itertools.product(codes,repeat=n):
+                  compare(''.join(parts))
+                  cases+=1
+          for i in range(0x110000):
+              ch=chr(i)
+              if i<256 or any(x in codes[:-1] for x in ch.upper()):
+                  compare(ch+'NN')
+                  cases+=1
+          for i in range(128):
+              compare(chr(i)*100+'ATG')
+              cases+=1
+          rng=random.Random(931)
+          chars=codes+codes.lower()+'.*? \n0xUußſé\0\ud800'
+          for _ in range(10000):
+              compare(''.join(rng.choices(chars,k=rng.randrange(400))))
+              cases+=1
+          for blocks in (1,2,4,12):
+              for offset in range(-3,4):
+                  n=8192*blocks+offset
+                  for s in (''.join(rng.choices(chars,k=n)),'-'*n+'sVnHD','a'*(n-2)+'ßſ'):
+                      compare(s)
+                      cases+=1
+          print('CHECK',cases,'inputs, identical float.hex or error')
+          class RNA(str):
+              def upper(self):
+                  return super().upper().replace('U','T')
+              def __getitem__(self,i):
+                  raise AssertionError('RNA must be normalized before slicing')
+          for size in (2,8191,8192,8193,100000):
+              s=RNA('g'+'u'*(size-1))
+              for m in modules:
+                  assert result(m,s)==(1/size).hex()
+          print('CHECK 5 subclass cases')
+          fname=Path('tests/data/chr17.hg19.part.fa')
+          header,seq=(Path('current')/fname).read_text().splitlines()
+          assert len(seq)==40000 and header=='>chr17'
+          assert (Path('original')/fname).read_bytes()==(Path('current')/fname).read_bytes()
+          class Derived(str):
+              def upper(self):
+                  return self
+              def count(self,x):
+                  raise AssertionError('unexpected subclass count')
+              def __str__(self):
+                  return 'ZZZ'
+          for item in ('ACGT','ACGY','AG-T','acgt','X'*40000+'C'):
+              compare(Derived(item))
+          print("CHECK 5 str.upper returning a subclass")
+          import math
+          from collections import Counter
+          orders=list(itertools.permutations(range(4)))
+          def bench(label,fn,args,reps):
+              timers=[timeit.Timer(lambda arg=arg:fn(arg)) for arg in args]
+              vals=[[v.hex() for v in fn(a)]for a in args]
+              assert all(x==vals[0] for x in vals)
+              times=[[] for _ in args]
+              for order in orders[:4]+orders:
+                  for i in order:times[i].append(timers[i].timeit(number=reps)*1000/reps)
+              ts=[statistics.median(t[4:])for t in times]
+              print('RESULT',label,'ms',*[round(t,5)for t in ts],'vs-current pct',*[round(100*(t/ts[1]-1),1)for t in ts[2:]])
+          def prop(seq):
+              return [s.gc_iupac for s in seq]
+          extra=0
+          rng=random.Random(421)
+          marks=['-','-GC','-XN-','-b--Y','ß--','--R--','...','--\u00a0','-U--W','--\u017f','--?','-N-','-X-','?--A','----']
+          for pos in (0,1,8190,8191,8192,8193,16382,16383,16384,16385):
+              for marker in marks:
+                  for tail in marks:
+                      compare('a'*pos+marker+'GaT'+tail)
+                      extra+=1
+          print('MATCH',extra,'boundary combinations')
+          for label in ['ordinary','1gap','1pct','10pct','gaps','mixed-gap','codes','endgap','dotted','ambig1pct','late','earlycode']:
+              texts=[]
+              for i in range(5):
+                  a=seq[i:]+seq[:i]
+                  if label=='1gap':a='-'+a[1:]
+                  if label=='1pct':a=''.join('-' if rng.random()<.01 else c for c in a)
+                  if label=='10pct':a=''.join('-' if rng.random()<.1 else c for c in a)
+                  if label=='gaps':a=a.replace('A','-')
+                  if label=='mixed-gap':a=a.replace('A','-').replace('TT','RY')
+                  if label=='dotted':a=a.replace('A','.')
+                  if label=='codes':a=''.join(rng.choices(codes[:-1],k=len(a)))
+                  if label=='endgap':a=''.join(a[k:k+8191]+'-' for k in range(0,len(a),8192))
+                  if label=='ambig1pct':a=''.join('Y' if rng.random()<.01 else c for c in a)
+                  if label=='late':a=''.join('R'+a[k+1:k+8192].replace('A','-') for k in range(0,len(a),8192))
+                  if label=='earlycode':a='R'+a[1:]
+                  texts.append(a)
+              bench(label,prop,[[m.Sequence(seq=s) for s in texts]for m in modules],2)
+          concrete=dict(A='A',T='T',G='G',C='C',M='AC',R='AG',W='AT',S='CG',Y='CT',K='GT',
+                        V='ACG',H='ACT',D='AGT',B='CGT',N='ACGT')
+          sixths={c:6*sum(b in 'GC' for b in bases)//len(bases) for c,bases in concrete.items()}
+          for name, expected_size in [('orchid',None),('gusanos16S.mafft',22540),('birds',128572),('channa',1119546)]:
+              path=Path(name+'.fa')
+              if expected_size is not None:
+                  assert path.stat().st_size == expected_size
+              records=[''.join(record.splitlines()[1:]) for record in path.read_text('ascii').split('>')[1:]]
+              counts=Counter(''.join(records).upper())
+              print('INPUT', name, len(records), sum(counts.values()), min(map(len,records)), max(map(len,records)), dict(counts))
+              if name=='orchid':
+                  assert len(records)==94 and counts['N']==541
+              if name=='gusanos16S.mafft':
+                  assert counts['Y']==176 and counts['-']==907
+              reference=[]
+              for record in records:
+                  bases=Counter(record.upper())
+                  numer=sum(w*bases[c] for c,w in sixths.items())
+                  denom=sum(bases[c] for c in sixths)
+                  reference.append(numer / (6*denom))
+              def scan(db):
+                  return [db[key][:].gc_iupac for key in db.keys()]
+              def reopen(mod):
+                  with mod.Fasta(str(path)) as db:
+                      return scan(db)
+              def compute(items):
+                  return [item.gc_iupac for item in items]
+              for text,v in zip(records,reference):
+                  compare(text)
+                  assert math.isclose(modules[0].Sequence(seq=text).gc_iupac,v,rel_tol=0,abs_tol=3e-16)
+              print('MATCH',name,len(reference),'records vs independent counts')
+              with modules[0].Fasta(str(path)) as db:
+                  assert [db[k][:].seq for k in db.keys()]==records
+              reps=max(1,min(12,300000//sum(counts.values())))
+              bench(name+'-GC',compute,[[m.Sequence(seq=s)for s in records]for m in modules],reps)
+              bench(name+'-indexed',reopen,modules,reps)
+          PY
