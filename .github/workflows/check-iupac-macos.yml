@@ -1,0 +1,67 @@
+name: Check weighted GC on macOS with Python 3.14 and 3.15
+on:
+  push:
+    branches: ['verify/iupac-macos-f52f428']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.15', '3.14']
+        os: [macos-latest]
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          ref: f52f428be4fdb3adf2ef64985a043a71798351bf
+      - name: Verify candidate and upstream
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = f52f428be4fdb3adf2ef64985a043a71798351bf
+          test "$(git rev-parse HEAD^)" = e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+          git log -2 --format=%H
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          
+      - name: install macOS dependencies
+        run: |
+          uname -m
+          sw_vers
+          brew install -q samtools bcftools xz
+      - name: setup python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+        
+      - name: upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: pip install development dependencies
+        run: |
+          python -m pip install cython
+          python -m pip install -r dev-requirements.txt
+          
+      - name: install pyfaidx from current branch
+        run: python -m pip install .
+        
+      - name: download test data
+        run: python tests/data/download_gene_fasta.py
+        
+      - name: run pyfaidx tests
+        run: |
+          python -c "import platform, sys, pyfaidx, pathlib; print('ENV',sys.version,platform.machine(),pyfaidx.__file__); assert pathlib.Path(pyfaidx.__file__).resolve()==pathlib.Path('pyfaidx/__init__.py').resolve()"
+          python -m pytest --cov=pyfaidx --cov-report=xml tests
+      - name: Verify coverage of updated method
+        run: |
+          python -c "import coverage,pyfaidx,inspect; cov=coverage.Coverage(); cov.load(); src=pyfaidx.Sequence.gc_iupac.fget; lines,start=inspect.getsourcelines(src); code=set(range(start,start+len(lines))); _,stmt,_,missing,_=cov.analysis2(pyfaidx.__file__); print('CONTROL gc_iupac', len(code.intersection(stmt)), 'statements, missing',sorted(code.intersection(missing))); assert code.intersection(stmt) and not code.intersection(missing)"
