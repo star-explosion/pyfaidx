@@ -1,0 +1,134 @@
+name: Check IUPAC block positions and indexed BGZF windows on chr22
+on:
+  push:
+    branches: ['verify/gc-bgzf-windows-cc285ae']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cc285aeaab3e0d4bf8a6d2a573ab12c57524aed5
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - name: Check commits
+        run: |
+          test "$(git -C current rev-parse HEAD)" = cc285aeaab3e0d4bf8a6d2a573ab12c57524aed5
+          test "$(git -C current rev-parse HEAD^)" = e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+          allow-prereleases: true
+      - name: Install and run sequence tests
+        working-directory: current
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pytest biopython==1.85
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Index the unmodified nf-core hg38 chr22 FASTA and compute a reference value
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          python - <<'PY'
+          from collections import Counter
+          from fractions import Fraction
+          from pathlib import Path
+          import platform
+          import original.pyfaidx as before
+          p = Path('hg38.chr22.fasta')
+          print("CPU", next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          print("ENV",platform.python_version(), platform.platform())
+          counts=Counter()
+          with p.open() as f:
+              key = next(f).split()[0][1:]
+              for line in f:
+                  counts.update(line.strip().upper())
+          print('INPUT',key,counts.total(),counts)
+          assert counts==Counter(N=13746483,A=9754562,T=9714634,C=8803739,G=8799045,R=2,Y=2,W=1)
+          codes=dict(A='A',T='T',G='G',C='C',N='ACGT',R='AG',Y='CT',W='AT')
+          weights={k:Fraction(sum(b in 'GC' for b in bases),len(bases)) for k,bases in codes.items()}
+          expected=float(sum(n*weights[k] for k,n in counts.items())/counts.total())
+          with before.Fasta(str(p)) as db:
+              assert list(db.keys())==[key] and len(db[key])==counts.total()
+          Path('reference.txt').write_text(key+' '+expected.hex())
+          print('CHECK reference',expected.hex())
+          PY
+      - name: Compare weighted GC on identical inputs with the first ambiguity at different positions
+        run: |
+          python -u - <<'PY'
+          import re, random, statistics, time, platform, itertools
+          from pathlib import Path
+          from collections import Counter
+          import original.pyfaidx as old, current.pyfaidx as new
+          from Bio import bgzf
+          for m,name in [(old,'original'),(new,'current')]:
+              assert Path(m.__file__).samefile(name+'/pyfaidx/__init__.py')
+          key,ref=Path('reference.txt').read_text().split()
+          src=Path('hg38.chr22.fasta')
+          gz=Path('hg38.chr22.fasta.gz')
+          with bgzf.BgzfWriter(str(gz),'wb') as out,src.open('rb') as data:
+              for chunk in iter(lambda:data.read(65536),b''):out.write(chunk)
+          with src.open() as f:
+              next(f)
+              seq=''.join(line.strip() for line in f)
+          points=[m.start() for m in re.finditer('[^ACGTN]',seq.upper())]
+          assert len(points)==5
+          print('INPUT ambiguous sites',[(i,seq[i])for i in points])
+          def benchmark(label,func,expected,pairs):
+              samples=[[],[]]
+              for i in range(pairs+2):
+                  for j in (i%2,1-i%2):
+                      start=time.perf_counter_ns()
+                      values=func[j]()
+                      ms=(time.perf_counter_ns()-start)/1e6
+                      assert [v.hex() for v in values]==expected,label
+                      if i>=2:samples[j].append(ms)
+              a,b=map(statistics.median,samples)
+              print('RESULT',label,'ms',round(a,4),round(b,4),'saved %',round(100*(1-b/a),1),'wins',sum(x>y for x,y in zip(*samples)),pairs)
+              print('SAMPLES',label,[[round(v,3)for v in s]for s in samples])
+          def gc(text):
+              c=Counter(text.upper())
+              return ((2*(c['G']+c['C'])+c['R']+c['Y']+c['N'])/(2*len(text))).hex()
+          rng=random.Random(327)
+          intervals=[(i-offset,i-offset+16384)for i in points for offset in (0,1,4095,8190,8191,8192,8193,12287,16382,16383) if i>=offset and i-offset+16384<=len(seq)]
+          for n in (8191,8192,8193):
+              for _ in range(32):
+                  s=rng.randrange(len(seq)-n+1)
+                  intervals.append((s,s+n))
+          rng.shuffle(intervals)
+          expected=[gc(seq[s:e])for s,e in intervals]
+          print('INPUT indexed windows',len(intervals),'bases',sum(e-s for s,e in intervals))
+          for path in (src,gz):
+              def scan(m,full):
+                  with m.Fasta(str(path)) as db:
+                      record=db[key]
+                      if full:return [record[:].gc_iupac]
+                      return [record[s:e].gc_iupac for s,e in intervals]
+              for m in (old,new):
+                  with m.Fasta(str(path)) as db:
+                      assert db[key][:].seq==seq
+                      assert all(db[key][s:e].seq==seq[s:e]for s,e in intervals)
+              indexes=[Path(str(path)+'.fai')]+([Path(str(path)+'.gzi')]if path==gz else [])
+              stamps=[p.stat().st_mtime_ns for p in indexes]
+              for full in (False,True):
+                  benchmark(path.name+('-full' if full else '-windows'),[lambda m=m:scan(m,full) for m in (old,new)],[ref] if full else expected,8 if full else 12)
+              assert stamps==[p.stat().st_mtime_ns for p in indexes]
+          sample=Path('current/tests/data/chr17.hg19.part.fa').read_text().splitlines()[1]
+          blocks=[(sample*2)[k*8191:(k+1)*8191] for k in range(8)]
+          assert all(len(b)==8191 and not set(b.upper())-set('ACGTN') for b in blocks)
+          for symbol in ('Y','-'):
+              for pos in (0,4096,8191):
+                  text=''.join(b[:pos]+symbol+b[pos:]for b in blocks)
+                  expected=gc(text.replace('-',''))
+                  if pos==0:reference=Counter(text)
+                  assert Counter(text)==reference
+                  items=[m.Sequence(seq=text) for m in (old,new)]
+                  benchmark('synthetic-'+symbol+'-at-'+str(pos),[lambda s=s:[s.gc_iupac for _ in range(16)]for s in items],[expected]*16,16)
+          print('MATCH identical float hex against independent reference on every run')
+          PY
