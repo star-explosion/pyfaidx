@@ -44,9 +44,16 @@ jobs:
           j=t.index('    def readline(',i)
           s=t[i:j]
           assert s.count('result += data')==2
+          baseline=s
           s=s.replace('result = "" if self._text else b""','parts = None')
           s=s.replace('result += data\n                break','if parts is None:\n                    return data\n                parts.append(data)\n                break')
           s=s.replace('result += data','if data:\n                    if parts is None:\n                        parts = []\n                    parts.append(data)').replace('return result','empty = "" if self._text else b""\n        return empty if parts is None else empty.join(parts)')
+          Path('pair.py').write_text(t[:i]+s+t[j:])
+          s=baseline
+          # Keep the first piece, collect a list only when more pieces remain.
+          s=s.replace('result = "" if self._text else b""','empty = "" if self._text else b""\n        first = empty\n        parts = None')
+          s=s.replace('result += data\n                break','if parts is None:\n                    return first + data\n                parts.append(data)\n                break')
+          s=s.replace('result += data','if parts is not None:\n                    parts.append(data)\n                elif first:\n                    parts = [first, data]\n                else:\n                    first = data').replace('return result','return first if parts is None else empty.join(parts)')
           file.write_text(t[:i]+s+t[j:])
           PY
           git -C joined diff --check -- Bio/bgzf.py
@@ -159,29 +166,37 @@ jobs:
       - name: Time repeated reads within and across blocks, binary and text
         run: |
           PYTHONPATH=bio python -u - <<'PY'
-          import importlib.util,time,statistics
+          import importlib.util, time, statistics, itertools
           mods=[]
-          for tree in ('bio','joined'):
-              spec=importlib.util.spec_from_file_location(tree,tree+'/Bio/bgzf.py')
+          for tree in ('bio','pair','joined'):
+              spec=importlib.util.spec_from_file_location(tree,'pair.py' if tree=='pair' else tree+'/Bio/bgzf.py')
               m=importlib.util.module_from_spec(spec)
               spec.loader.exec_module(m)
               mods.append(m)
+          with open('chr.fa','rb') as f:reference=f.read(4194304)
+          orders=list(itertools.permutations(range(3)))
           for mode in ('rb','rt'):
-              for n in (4,150,8192,65535,65536,65537,1048576):
-                  loops=min(200000,4194304//n)
-                  samples=[[],[]]
-                  with mods[0].BgzfReader('chr.fa.gz',mode=mode) as a,mods[1].BgzfReader('chr.fa.gz',mode=mode)as b:
-                      for i in range(14):
-                          for j in (i%2,1-i%2):
-                              r=(a,b)[j]
-                              r.seek(0)
-                              read=r.read
-                              start=time.perf_counter_ns()
-                              for k in range(loops):last=read(n)
-                              if i>=2:samples[j].append((time.perf_counter_ns()-start)/loops)
-                          assert a.tell()==b.tell() and len(last)==n
-                  x,y=map(statistics.median,samples)
-                  print('RESULT stream',mode,n,loops,'ns',round(x,1),round(y,1),'change%',round(100*(y/x-1),2),'wins',sum(a>b for a,b in zip(*samples)))
+              for n in (4,150,8192,65535,65536,65537,131072,1048576):
+                  loops=min(100000,len(reference)//n)
+                  samples=[[],[],[]]
+                  readers=[m.BgzfReader('chr.fa.gz',mode=mode) for m in mods]
+                  expected=reference[:n*loops]
+                  if mode=='rt': expected=expected.decode('latin-1')
+                  for r in readers:
+                      assert expected[:0].join(r.read(n)for _ in range(loops))==expected
+                  for i in range(24):
+                      for j in orders[i%6]:
+                          r=readers[j]
+                          r.seek(0)
+                          read=r.read
+                          start=time.perf_counter_ns()
+                          for k in range(loops):last=read(n)
+                          samples[j].append((time.perf_counter_ns()-start)/loops)
+                          assert last==expected[-n:]
+                      assert len({r.tell()for r in readers})==1
+                  for r in readers:r.close()
+                  x,y,z=map(statistics.median,samples)
+                  print('RESULT stream',mode,n,loops,'ns base/list/deferred',round(x,1),round(y,1),round(z,1),'change vs base/list %',round(100*(z/x-1),2),round(100*(z/y-1),2),'wins over base',sum(a>c for a,c in zip(samples[0],samples[2])))
           PY
       - name: Verify module examples on both trees
         run: |
