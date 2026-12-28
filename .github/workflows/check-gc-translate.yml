@@ -1,0 +1,169 @@
+name: Check weighted GC suffix translation against both controls
+on:
+  push:
+    branches: ['verify/gc-translate-suffix-cc285ae']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ${{ matrix.python == '3.7' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.7','3.12','3.15','pypy3.11']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cc285aeaab3e0d4bf8a6d2a573ab12c57524aed5
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - name: Check commits
+        run: |
+          test "$(git -C current rev-parse HEAD)" = cc285aeaab3e0d4bf8a6d2a573ab12c57524aed5
+          test "$(git -C current rev-parse HEAD^)" = e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Install and run sequence tests
+        working-directory: current
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pytest
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Compare the same weighted-GC calculations on supported interpreters
+        run: |
+          python -u - <<'PY'
+          import importlib.util, random, timeit, statistics, sys, platform, itertools
+          from pathlib import Path
+          print("ENV",platform.python_implementation(),sys.version.splitlines()[0])
+          import shutil
+          shutil.copytree('current/pyfaidx','direct/pyfaidx')
+          path=Path('direct/pyfaidx/__init__.py')
+          t=path.read_text()
+          start=t.index('        full = two_thirds = half = one_third = total = 0')
+          end=t.index(chr(10),t.index('        return (full + two_thirds',start))
+          alt=(t[:start]+"        full = two_thirds = half = one_third = total = 0\n        for block in blocks:\n            full += block.count('G') + block.count('C')\n            half += block.count('N')\n\n            # Only the suffix can contain other IUPAC codes or gaps.\n            start = _ACGTN.match(block).end()\n            total += start\n            if start == len(block):\n                continue\n            # Drop non-IUPAC characters as in gc_strict.\n            tail = block[start:].encode('ascii', 'ignore')\n            bases = tail.translate(None, _NON_IUPAC)\n            total += len(bases)\n            full += bases.count(b'S')\n            two_thirds += bases.count(b'B') + bases.count(b'V')\n            half += (bases.count(b'M') + bases.count(b'R') +\n                     bases.count(b'Y') + bases.count(b'K'))\n            one_third += bases.count(b'H') + bases.count(b'D')\n\n        return (full + two_thirds * (2 / 3) + half * 0.5 + one_third / 3) / total"+t[end:]).replace("_NON_IUPAC = re.compile(r'[^ACGTMRWSYKVHDBN]')","_NON_IUPAC = bytes(i for i in range(128) if i not in b'ACGTMRWSYKVHDBN')")
+          assert '_NON_IUPAC = bytes' in alt
+          path.write_text(alt)
+          print('ORDER upstream cc285ae translate')
+          modules=[]
+          for name in ('original','current','direct'):
+              path=Path(name)/'pyfaidx/__init__.py'
+              spec=importlib.util.spec_from_file_location(name,path)
+              module=importlib.util.module_from_spec(spec)
+              sys.modules[name]=module
+              spec.loader.exec_module(module)
+              assert Path(module.Sequence.gc_iupac.fget.__code__.co_filename).samefile(path)
+              modules.append(module)
+          def result(module,text):
+              try:
+                  return module.Sequence(seq=text).gc_iupac.hex()
+              except Exception as error:
+                  return type(error).__name__,str(error)
+          def compare(s):
+              x,y,z=(result(m,s) for m in modules)
+              assert x==y==z,(repr(s[:30]),x,y,z)
+          codes='ACGTMRWSYKVHDBN-'
+          cases=0
+          for n in range(4):
+              for parts in itertools.product(codes,repeat=n):
+                  compare(''.join(parts))
+                  cases+=1
+          for i in range(0x110000):
+              ch=chr(i)
+              if i<256 or any(x in codes[:-1] for x in ch.upper()):
+                  compare(ch+'NN')
+                  cases+=1
+          for i in range(128):
+              compare(chr(i)*100+'ATG')
+              cases+=1
+          rng=random.Random(931)
+          chars=codes+codes.lower()+'.*? \n0xUußſé\0\ud800'
+          for _ in range(10000):
+              compare(''.join(rng.choices(chars,k=rng.randrange(400))))
+              cases+=1
+          for blocks in (1,2,4,12):
+              for offset in range(-3,4):
+                  n=8192*blocks+offset
+                  for s in (''.join(rng.choices(chars,k=n)),'-'*n+'sVnHD','a'*(n-2)+'ßſ'):
+                      compare(s)
+                      cases+=1
+          print('CHECK',cases,'inputs, identical float.hex or error')
+          class RNA(str):
+              def upper(self):
+                  return super().upper().replace('U','T')
+              def __getitem__(self,i):
+                  raise AssertionError('RNA must be normalized before slicing')
+          for size in (2,8191,8192,8193,100000):
+              s=RNA('g'+'u'*(size-1))
+              for m in modules:
+                  assert result(m,s)==(1/size).hex()
+          print('CHECK 5 subclass cases')
+          fname=Path('tests/data/chr17.hg19.part.fa')
+          header,seq=(Path('current')/fname).read_text().splitlines()
+          assert len(seq)==40000 and header=='>chr17'
+          assert (Path('original')/fname).read_bytes()==(Path('current')/fname).read_bytes()
+          def bench(label,fs,n):
+              assert len(fs)==3
+              for f in fs:
+                  for _ in range(3):f()
+              times=[[],[],[]]
+              orders=list(itertools.permutations(range(3)))*2
+              random.Random(103).shuffle(orders)
+              for order in orders:
+                  for k in order:
+                      times[k].append(timeit.timeit(fs[k],number=1)*1e6/n)
+              a,b,c=map(statistics.median,times)
+              print('RESULT',label,*[round(x,4) for x in (a,b,c)],round(a/c,3),round(b/c,3),sum(x>y for x,y in zip(times[1],times[2])))
+          def window_function(rec,starts,width):
+              def scan():
+                  return [rec[i:i+width].gc_iupac for i in starts]
+              return scan
+          def property_function(module,windows):
+              values=[module.Sequence(seq=s) for s in windows]
+              return lambda:[s.gc_iupac for s in values]
+          shutil.copytree('current/tests/data','direct/tests/data')
+          with modules[0].Fasta(str(Path('original')/fname)) as a, modules[1].Fasta(str(Path('current')/fname)) as b, modules[2].Fasta(str(Path('direct')/fname)) as c:
+              for w in (1,20,100,150,1000,8191,8192,8193,16384):
+                  n=512 if w<=1000 else 64
+                  starts=rng.sample(range(len(seq)-w+1),n)
+                  windows=[seq[i:i+w] for i in starts]
+                  fns=[window_function(db['chr17'],starts,w) for db in (a,b,c)]
+                  props=[property_function(m,windows)for m in modules]
+                  reference=[v.hex() for v in props[0]()]
+                  for f in fns+props:
+                      assert [v.hex() for v in f()]==reference
+                  bench('get+gc '+str(w),fns,n)
+                  bench('gc '+str(w),props,n)
+          class Derived(str):
+              def upper(self):
+                  return self
+              def count(self,x):
+                  raise AssertionError('unexpected subclass count')
+              def __str__(self):
+                  return 'ZZZ'
+          for item in ('ACGT','ACGY','AG-T','acgt','X'*40000+'C'):
+              compare(Derived(item))
+          print("CHECK 5 str.upper returning a subclass")
+          for label in ('chr17','gaps','codes','ambiguous1pct','end','endgap','masked','allN','lower'):
+              windows=[]
+              for i in range(16):
+                  sample=seq[i:]+seq[:i]
+                  if label=='gaps':sample=sample.replace('A','-')
+                  if label=='codes':sample=''.join(rng.choices(codes[:-1],k=len(seq)))
+                  if label=='ambiguous1pct':sample=''.join(rng.choice('YWR') if rng.random()<0.01 else ch for ch in sample)
+                  if label in ('end','endgap'):
+                      sample=''.join(sample[j:j+8191]+('Y' if label=='end' else '-') for j in range(0,len(seq),8192))
+                  if label=='masked':sample=sample.replace('A','N')
+                  if label=='allN':sample='N'*len(seq)
+                  if label=='lower':sample=sample.lower()
+                  compare(sample)
+                  windows.append(sample)
+              fs=[property_function(m,windows)for m in modules]
+              bench('mix '+label,fs,len(windows))
+          PY
