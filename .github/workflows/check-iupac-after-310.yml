@@ -1,0 +1,407 @@
+name: Test weighted GC on master after the spliced sequence change
+on:
+  push:
+    branches: ['verify/iupac-after-310-0fecf1a']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ${{ matrix.python == '3.7' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.7','3.8','3.9','3.10','3.11','3.12','3.13','3.14','3.15','pypy3.11']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0fecf1a6bea1ef55f0a8723d41b42cd0069913a3
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - name: Check commits
+        run: |
+          test "$(git -C current rev-parse HEAD)" = 0fecf1a6bea1ef55f0a8723d41b42cd0069913a3
+          test "$(git -C current rev-parse HEAD^)" = d75eb720cced7d1fe81b73db104c4f8c793c0e0e
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original d75eb720cced7d1fe81b73db104c4f8c793c0e0e
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Install and run sequence tests
+        working-directory: current
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pytest
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Compare the same weighted-GC calculations on supported interpreters
+        run: |
+          python -u - <<'PY'
+          import importlib.util, random, timeit, statistics, sys, platform, itertools
+          from pathlib import Path
+          print("ENV",platform.python_implementation(),sys.version.splitlines()[0])
+          modules=[]
+          for name in ('original','current'):
+              path=Path(name)/'pyfaidx/__init__.py'
+              spec=importlib.util.spec_from_file_location(name,path)
+              module=importlib.util.module_from_spec(spec)
+              sys.modules[name]=module
+              spec.loader.exec_module(module)
+              assert Path(module.Sequence.gc_iupac.fget.__code__.co_filename).samefile(path)
+              modules.append(module)
+          def result(module,text):
+              try:
+                  return module.Sequence(seq=text).gc_iupac.hex()
+              except Exception as error:
+                  return type(error).__name__,str(error)
+          def compare(s):
+              x,y=(result(m,s) for m in modules)
+              assert x==y,(repr(s[:30]),x,y)
+          codes='ACGTMRWSYKVHDBN-'
+          cases=0
+          for n in range(4):
+              for parts in itertools.product(codes,repeat=n):
+                  compare(''.join(parts))
+                  cases+=1
+          for i in range(0x110000):
+              ch=chr(i)
+              if i<256 or any(x in codes[:-1] for x in ch.upper()):
+                  compare(ch+'NN')
+                  cases+=1
+          for i in range(128):
+              compare(chr(i)*100+'ATG')
+              cases+=1
+          rng=random.Random(931)
+          chars=codes+codes.lower()+'.*? \n0xUußſé\0\ud800'
+          for _ in range(10000):
+              compare(''.join(rng.choices(chars,k=rng.randrange(400))))
+              cases+=1
+          for blocks in (1,2,4,12):
+              for offset in range(-3,4):
+                  n=8192*blocks+offset
+                  for s in (''.join(rng.choices(chars,k=n)),'-'*n+'sVnHD','a'*(n-2)+'ßſ'):
+                      compare(s)
+                      cases+=1
+          print('CHECK',cases,'inputs, identical float.hex or error')
+          class RNA(str):
+              def upper(self):
+                  return super().upper().replace('U','T')
+              def __getitem__(self,i):
+                  raise AssertionError('RNA must be normalized before slicing')
+          for size in (2,8191,8192,8193,100000):
+              s=RNA('g'+'u'*(size-1))
+              for m in modules:
+                  assert result(m,s)==(1/size).hex()
+          print('CHECK 5 subclass cases')
+          fname=Path('tests/data/chr17.hg19.part.fa')
+          header,seq=(Path('current')/fname).read_text().splitlines()
+          assert len(seq)==40000 and header=='>chr17'
+          assert (Path('original')/fname).read_bytes()==(Path('current')/fname).read_bytes()
+          def bench(label,fs,n):
+              for f in fs:
+                  for _ in range(3):f()
+              times=[[],[]]
+              for r in range(14):
+                  for k in (r%2,1-r%2):
+                      v=timeit.timeit(fs[k],number=1)*1e6/n
+                      if r>=2: times[k].append(v)
+              a,b=map(statistics.median,times)
+              print('RESULT',label,'us',round(a,4),round(b,4),'ratio',round(a/b,3),'wins',sum(x>y for x,y in zip(*times)))
+          def window_function(rec,starts,width):
+              def scan():
+                  return [rec[i:i+width].gc_iupac for i in starts]
+              return scan
+          def property_function(module,windows):
+              values=[module.Sequence(seq=s) for s in windows]
+              return lambda:[s.gc_iupac for s in values]
+          with modules[0].Fasta(str(Path('original')/fname)) as a, modules[1].Fasta(str(Path('current')/fname)) as b:
+              for w in (1,20,100,150,1000,8191,8192,8193,16384):
+                  n=512 if w<=1000 else 64
+                  starts=rng.sample(range(len(seq)-w+1),n)
+                  windows=[seq[i:i+w] for i in starts]
+                  fns=[window_function(db['chr17'],starts,w) for db in (a,b)]
+                  props=[property_function(m,windows)for m in modules]
+                  reference=[v.hex() for v in props[0]()]
+                  for f in fns+props:
+                      assert [v.hex() for v in f()]==reference
+                  bench('get+gc '+str(w),fns,n)
+                  bench('gc '+str(w),props,n)
+          PY
+          class Derived(str):
+              def upper(self):
+                  return self
+              def count(self,x):
+                  raise AssertionError('unexpected subclass count')
+              def __str__(self):
+                  return 'ZZZ'
+          for item in ('ACGT','ACGY','AG-T','acgt','X'*40000+'C'):
+              compare(Derived(item))
+          print("CHECK 5 str.upper returning a subclass")
+          for label in ('chr17','gaps','codes','ambiguous1pct','end','endgap','masked','allN','lower'):
+              windows=[]
+              for i in range(16):
+                  sample=seq[i:]+seq[:i]
+                  if label=='gaps':sample=sample.replace('A','-')
+                  if label=='codes':sample=''.join(rng.choices(codes[:-1],k=len(seq)))
+                  if label=='ambiguous1pct':sample=''.join(rng.choice('YWR') if rng.random()<0.01 else ch for ch in sample)
+                  if label in ('end','endgap'):
+                      sample=''.join(sample[j:j+8191]+('Y' if label=='end' else '-') for j in range(0,len(seq),8192))
+                  if label=='masked':sample=sample.replace('A','N')
+                  if label=='allN':sample='N'*len(seq)
+                  if label=='lower':sample=sample.lower()
+                  compare(sample)
+                  windows.append(sample)
+              fs=[property_function(m,windows)for m in modules]
+              bench('mix '+label,fs,len(windows))
+          PY
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.15']
+        include:
+          - os: ubuntu-latest
+            python-version: '3.12'
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          ref: 0fecf1a6bea1ef55f0a8723d41b42cd0069913a3
+      - name: Verify candidate and upstream
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 0fecf1a6bea1ef55f0a8723d41b42cd0069913a3
+          test "$(git rev-parse HEAD^)" = d75eb720cced7d1fe81b73db104c4f8c793c0e0e
+          git log -2 --format=%H
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          
+      - name: install macOS dependencies
+        if: ${{ matrix.os == 'macos-15' }}
+        run: brew install -q samtools bcftools xz
+          
+      - name: setup python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+        
+      - name: upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: pip install development dependencies
+        run: |
+          python -m pip install cython
+          python -m pip install -r dev-requirements.txt
+          
+      - name: install pysam under Linux
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        run: python -m pip install pysam
+          
+      - name: install pyfaidx from current branch
+        run: python -m pip install .
+        
+      - name: download test data
+        run: python tests/data/download_gene_fasta.py
+        
+      - name: run pyfaidx tests
+        run: |
+          python -c "import platform, sys, pyfaidx, pathlib; print('ENV',sys.version,platform.machine(),pyfaidx.__file__); assert pathlib.Path(pyfaidx.__file__).resolve()==pathlib.Path('pyfaidx/__init__.py').resolve()"
+          pytest --cov=pyfaidx --cov-report=xml tests
+      - name: Verify coverage of updated method
+        run: |
+          python -c "import coverage,pyfaidx,inspect; cov=coverage.Coverage(); cov.load(); src=pyfaidx.Sequence.gc_iupac.fget; lines,start=inspect.getsourcelines(src); code=set(range(start,start+len(lines))); _,stmt,_,missing,_=cov.analysis2(pyfaidx.__file__); print('CONTROL gc_iupac', len(code.intersection(stmt)), 'statements, missing',sorted(code.intersection(missing))); assert code.intersection(stmt) and not code.intersection(missing)"
+  examples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0fecf1a6bea1ef55f0a8723d41b42cd0069913a3
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check parent and install package metadata
+        run: |
+          test "$(git -C current rev-parse HEAD)" = 0fecf1a6bea1ef55f0a8723d41b42cd0069913a3
+          test "$(git -C current rev-parse HEAD^)" = d75eb720cced7d1fe81b73db104c4f8c793c0e0e
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original HEAD^
+          python -m pip install ./current
+      - name: Read pinned FASTA data without edits
+        run: |
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/biopython/biopython/a8186738bec5b9ef488a0e2b014f45f231c270a9/Doc/examples/ls_orchid.fasta -o orchid.fa
+          for f in birds gusanos16S.mafft channa; do
+            curl --retry 3 -fsSL "https://raw.githubusercontent.com/ddarriba/modeltest/1066356b984100897b8bd38ac771c5c950984c01/example-data/dna/$f.fas" -o "$f.fa"
+          done
+      - name: Compare each value and time indexed FASTA reads with gc_iupac
+        run: |
+          python -u - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import math, platform, statistics, timeit
+          import original.pyfaidx as before
+          import current.pyfaidx as after
+          for module, source in [(before,'original'),(after,'current')]:
+              print('ENV', platform.python_version(), module.__file__)
+              assert Path(module.__file__).samefile(source+'/pyfaidx/__init__.py')
+          print('CPU',next(s for s in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in s))
+          concrete=dict(A='A',T='T',G='G',C='C',M='AC',R='AG',W='AT',S='CG',Y='CT',K='GT',
+                        V='ACG',H='ACT',D='AGT',B='CGT',N='ACGT')
+          sixths={c:6*sum(b in 'GC' for b in bases)//len(bases) for c,bases in concrete.items()}
+          for name, expected_size in [('orchid',None),('gusanos16S.mafft',22540),('birds',128572),('channa',1119546)]:
+              path=Path(name+'.fa')
+              if expected_size is not None:
+                  assert path.stat().st_size == expected_size
+              records=[''.join(record.splitlines()[1:]) for record in path.read_text('ascii').split('>')[1:]]
+              counts=Counter(''.join(records).upper())
+              print('INPUT', name, len(records), sum(counts.values()), min(map(len,records)), max(map(len,records)), dict(counts))
+              if name=='orchid':
+                  assert len(records)==94 and counts['N']==541
+              if name=='gusanos16S.mafft':
+                  assert counts['Y']==176 and counts['-']==907
+              reference=[]
+              for record in records:
+                  bases=Counter(record.upper())
+                  numer=sum(w*bases[c] for c,w in sixths.items())
+                  denom=sum(bases[c] for c in sixths)
+                  reference.append(numer / (6*denom))
+              def scan(db):
+                  return [db[key][:].gc_iupac for key in db.keys()]
+              def reopen(mod):
+                  with mod.Fasta(str(path)) as db:
+                      return scan(db)
+              with before.Fasta(str(path)) as old, after.Fasta(str(path)) as new:
+                  for db in (old,new):
+                      assert [db[k][:].seq for k in db.keys()]==records
+                  values=scan(old)
+                  assert len(values)==len(reference)
+                  assert all(math.isclose(a,b,rel_tol=0,abs_tol=3e-16) for a,b in zip(values,reference))
+                  print('CHECK', name, len(values), max(abs(a-b) for a,b in zip(values,reference)))
+                  for label,fn,args in [('open-index-and-read',reopen,(before,after)),('already-open',scan,(old,new))]:
+                      expected=list(map(float.hex,values))
+                      assert all(list(map(float.hex,fn(x)))==expected for x in args)
+                      timers=[timeit.Timer(lambda x=x:fn(x)) for x in args]
+                      samples=[[],[]]
+                      reps=max(2,min(32,1500000//sum(counts.values())))
+                      for i in range(16):
+                          for j in (i%2,1-i%2):
+                              samples[j].append(1000*timers[j].timeit(number=reps)/reps)
+                      for x in args:
+                          assert list(map(float.hex,fn(x)))==expected
+                      a,b=map(statistics.median,samples)
+                      print('RESULT',name,label,reps,'per round ms/pass',round(a,5),round(b,5),'ratio',round(a/b,4),'wins',sum(x>y for x,y in zip(*samples)),'of 16')
+          PY
+  chromosome:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0fecf1a6bea1ef55f0a8723d41b42cd0069913a3
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check revisions and install package metadata
+        run: |
+          test "$(git -C current rev-parse HEAD)" = 0fecf1a6bea1ef55f0a8723d41b42cd0069913a3
+          test "$(git -C current rev-parse HEAD^)" = d75eb720cced7d1fe81b73db104c4f8c793c0e0e
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original HEAD^
+          python -m pip install ./current
+      - name: Index the unmodified nf-core hg38 chr22 FASTA and compute a reference value
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          python - <<'PY'
+          from collections import Counter
+          from fractions import Fraction
+          from pathlib import Path
+          import platform
+          import original.pyfaidx as before
+          p = Path('hg38.chr22.fasta')
+          print("CPU", next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          print("ENV",platform.python_version(), platform.platform())
+          counts=Counter()
+          with p.open() as f:
+              key = next(f).split()[0][1:]
+              for line in f:
+                  counts.update(line.strip().upper())
+          print('INPUT',key,counts.total(),counts)
+          assert counts==Counter(N=13746483,A=9754562,T=9714634,C=8803739,G=8799045,R=2,Y=2,W=1)
+          codes=dict(A='A',T='T',G='G',C='C',N='ACGT',R='AG',Y='CT',W='AT')
+          weights={k:Fraction(sum(b in 'GC' for b in bases),len(bases)) for k,bases in codes.items()}
+          expected=float(sum(n*weights[k] for k,n in counts.items())/counts.total())
+          with before.Fasta(str(p)) as db:
+              assert list(db.keys())==[key] and len(db[key])==counts.total()
+          Path('reference.txt').write_text(key+' '+expected.hex())
+          print('CHECK reference',expected.hex())
+          PY
+      - name: Measure open, read, weighted GC and close with a prebuilt index
+        run: |
+          cat > run.py <<'PY'
+          import sys, time, tracemalloc, resource, json, importlib
+          from pathlib import Path
+          checkout,mode=sys.argv[1:]
+          lib=importlib.import_module(checkout+'.pyfaidx')
+          assert Path(lib.__file__).samefile(checkout+'/pyfaidx/__init__.py')
+          key,ref=Path('reference.txt').read_text().split()
+          index=Path('hg38.chr22.fasta.fai')
+          stamp=index.stat().st_mtime_ns
+          clock=time.perf_counter_ns
+          rss=lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
+          start=clock()
+          with lib.Fasta('hg38.chr22.fasta',rebuild=False) as db:
+              seq=db[key][:]
+              assert len(seq)==50818468 and type(seq.seq) is str
+              loaded=rss()
+              if mode=='alloc':
+                  tracemalloc.start()
+              t=clock()
+              x=seq.gc_iupac if mode!='fetch' else None
+              after=clock()
+              peak=tracemalloc.get_traced_memory()[1] if mode=='alloc' else 0
+          end=clock()
+          high=rss()
+          assert index.stat().st_mtime_ns==stamp
+          if mode!='fetch':
+              assert x.hex()==ref
+          print(json.dumps(dict(total_ms=(end-start)/1e6,gc_ms=(after-t)/1e6,read_hwm=loaded,process_hwm=high,alloc_bytes=peak)))
+          PY
+          python -u - <<'PY'
+          from statistics import median
+          from subprocess import check_output
+          import sys,json
+          pair=('original','current')
+          def run(v,mode):
+              return json.loads(check_output([sys.executable,'run.py',v,mode],text=True))
+          for mode,n in [('fetch',4),('timed',10),('alloc',2)]:
+              data={v:[] for v in pair}
+              for i in range(-1,n):
+                  for v in (pair if i%2==0 else pair[::-1]):
+                      r=run(v,mode)
+                      print('TRIAL',mode,i,v,r)
+                      if i>=0: data[v].append(r)
+              for v,rows in data.items():
+                  m={k:round(median(row[k] for row in rows),4) for k in rows[0]}
+                  print('RESULT',mode,v,len(rows),m)
+              if mode=='timed':
+                  print("CHECK faster in",sum(a['total_ms']>b['total_ms'] for a,b in zip(*data.values())),"of",n,"paired reads")
+          print("MATCH 28 GC values including warmups, all equal to the independent reference")
+          PY
