@@ -1,0 +1,138 @@
+name: Isolate BGZF read costs on indexed chr22, excluding GC
+on:
+  push:
+    branches: ['verify/bgzf-read-cost-cc285ae']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cc285aeaab3e0d4bf8a6d2a573ab12c57524aed5
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - name: Check commits
+        run: |
+          test "$(git -C current rev-parse HEAD)" = cc285aeaab3e0d4bf8a6d2a573ab12c57524aed5
+          test "$(git -C current rev-parse HEAD^)" = e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+          allow-prereleases: true
+      - name: Install and run sequence tests
+        working-directory: current
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pytest biopython==1.85
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Index the unmodified nf-core hg38 chr22 FASTA and compute a reference value
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          python - <<'PY'
+          from collections import Counter
+          from fractions import Fraction
+          from pathlib import Path
+          import platform
+          import original.pyfaidx as before
+          p = Path('hg38.chr22.fasta')
+          print("CPU", next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          print("ENV",platform.python_version(), platform.platform())
+          counts=Counter()
+          with p.open() as f:
+              key = next(f).split()[0][1:]
+              for line in f:
+                  counts.update(line.strip().upper())
+          print('INPUT',key,counts.total(),counts)
+          assert counts==Counter(N=13746483,A=9754562,T=9714634,C=8803739,G=8799045,R=2,Y=2,W=1)
+          codes=dict(A='A',T='T',G='G',C='C',N='ACGT',R='AG',Y='CT',W='AT')
+          weights={k:Fraction(sum(b in 'GC' for b in bases),len(bases)) for k,bases in codes.items()}
+          expected=float(sum(n*weights[k] for k,n in counts.items())/counts.total())
+          with before.Fasta(str(p)) as db:
+              assert list(db.keys())==[key] and len(db[key])==counts.total()
+          Path('reference.txt').write_text(key+' '+expected.hex())
+          print('CHECK reference',expected.hex())
+          PY
+      - name: Compare indexed reads and the cost of assembling decompressed bytes
+        run: |
+          python -u - <<'PY'
+          import re, random, statistics, time, platform, itertools
+          from pathlib import Path
+          from collections import Counter
+          import original.pyfaidx as old, current.pyfaidx as new
+          from Bio import bgzf
+          for m,name in [(old,'original'),(new,'current')]:
+              assert Path(m.__file__).samefile(name+'/pyfaidx/__init__.py')
+          key,ref=Path('reference.txt').read_text().split()
+          src=Path('hg38.chr22.fasta')
+          gz=Path('hg38.chr22.fasta.gz')
+          with bgzf.BgzfWriter(str(gz),'wb') as out,src.open('rb') as data:
+              for chunk in iter(lambda:data.read(65536),b''):out.write(chunk)
+          import textwrap,inspect,sys,io
+          from Bio import __version__ as bio
+          print('ENV Biopython',bio)
+          assert bio=='1.85'
+          original=bgzf.BgzfReader.read
+          source=textwrap.dedent(inspect.getsource(original))
+          assert source.count('result += data')==2 and source.count('return result')==1
+          change=source.replace('result = "" if self._text else b""','parts = []').replace('result += data','parts.append(data)').replace('return result','return ("" if self._text else b"").join(parts)')
+          namespace={}
+          exec(change,vars(bgzf),namespace)
+          join=namespace['read']
+          print('CONTROL only change: collect blocks, join once')
+          with src.open() as f:
+              next(f)
+              seq=''.join(line.strip() for line in f)
+          with old.Fasta(str(gz)) as db:
+              assert len(db[key])==len(seq)
+          stamps={path:path.stat().st_mtime_ns for path in (Path(str(gz)+'.fai'),Path(str(gz)+'.gzi'))}
+          rng=random.Random(327)
+          short=[(s,s+150)for s in rng.sample(range(0,len(seq)-151),256)]
+          windows=[(s,s+8192)for s in rng.sample(range(0,len(seq)-8193),128)]
+          for name,regions,reps in [('256x150',short,10),('128x8192',windows,10),('1MiB',[(14155776,15204352)],8),('8MiB',[(14155776,22544384)],8),('32MiB',[(14155776,47710208)],6),('full',[(0,len(seq))],6)]:
+              target=[seq[s:e]for s,e in regions]
+              samples=[[],[]]
+              for r in range(reps+2):
+                  for k in (r%2,1-r%2):
+                      bgzf.BgzfReader.read=(original,join)[k]
+                      start=time.perf_counter_ns()
+                      with old.Fasta(str(gz))as db:
+                          values=[db[key][a:b].seq for a,b in regions]
+                      elapsed=(time.perf_counter_ns()-start)/1e6
+                      assert values==target
+                      del values
+                      if r>=2:samples[k].append(elapsed)
+              a,b=map(statistics.median,samples)
+              print('RESULT',name,'open read close no GC ms',round(a,3),round(b,3),'ratio',round(a/b,3),'wins',sum(x>y for x,y in zip(*samples)),reps)
+              print('SAMPLES',name,[[round(v,3)for v in s]for s in samples])
+          assert all(path.stat().st_mtime_ns==v for path,v in stamps.items())
+          bgzf.BgzfReader.read=original
+          data=src.read_bytes()
+          for mode in ('rb','rt'):
+              for n in (0,1,65535,65536,65537,131072,262145):
+                  with bgzf.BgzfReader(str(gz),mode)as a,bgzf.BgzfReader(str(gz),mode)as b:
+                      for size in (n,1,65536,0,225):
+                          x=original(a,size)
+                          z=join(b,size)
+                          assert type(x)==type(z) and x==z and a.tell()==b.tell()
+              with bgzf.BgzfReader(str(gz),mode)as a,bgzf.BgzfReader(str(gz),mode)as b:
+                  a.seek(0)
+                  b.seek(0)
+                  for pos,clen,offset,ulen in bgzf.BgzfBlocks(io.BytesIO(gz.read_bytes())):
+                      if offset+ulen==len(data):
+                          a.seek(pos<<16)
+                          b.seek(pos<<16)
+                          break
+                  else:raise AssertionError('last block missing')
+                  for size in (ulen+1,5,0):
+                      x=original(a,size)
+                      z=join(b,size)
+                      assert type(x)==type(z) and x==z and a.tell()==b.tell()
+          print('MATCH all sequences, short reads on binary and text, positions, final block and EOF')
+          PY
