@@ -305,6 +305,15 @@ def test_faidx_cli_transform_nucleotides():
     os.remove(temp_fasta.name)
     os.remove(transform_table.name)
 
+def test_nucleotide_counts_with_ambiguous_bases(tmp_path, capsys):
+    fasta = tmp_path / 'mixed.fa'
+    fasta.write_text('>mixed\naAtcGnnRrY-\n')
+    main(['--transform', 'nucleotide', str(fasta)])
+    row = capsys.readouterr().out.splitlines()[1].split('\t')
+    assert row[:-1] == ['mixed', '1', '11', '2', '1', '1', '1', '2']
+    assert sorted(row[-1].split('|')) == ['-:1', 'R:2', 'Y:1']
+
+
 def test_faidx_cli_transform_transposed():
     """Test that the CLI can transform sequences to transposed format."""
     with NamedTemporaryFile(delete=False) as temp_fasta:
