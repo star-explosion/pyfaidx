@@ -1,0 +1,103 @@
+name: Compare nucleotide counts on ambiguous and aligned inputs
+on:
+  push:
+    branches: ['verify/nucleotide-extras-db5d903']
+permissions:
+  contents: read
+jobs:
+  nucleotide:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.15','pypy3.11']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: db5d903f370a17c014cdd0844056b98d50c0065a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Verify changes and install
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = db5d903f370a17c014cdd0844056b98d50c0065a
+          test "$(git rev-parse HEAD^)" = e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'pyfaidx/cli.py\ntests/test_faidx.py')"
+          git show HEAD^:pyfaidx/cli.py > original.py
+          python -m pip install .
+      - name: Get public chromosome and alignment data
+        run: |
+          set -eu
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/ddarriba/modeltest/1066356b984100897b8bd38ac771c5c950984c01/example-data/dna/gusanos16S.mafft.fas -o alignment.fa
+      - name: Compare transform methods on loaded sequences
+        run: |
+          PYTHONHASHSEED=71 python -u - <<'PY'
+          import itertools,random,os,statistics,timeit,platform,sys
+          import original
+          from pyfaidx import cli,Fasta,Sequence
+          from types import SimpleNamespace
+          from pathlib import Path
+          import inspect
+          print('ENV',platform.python_implementation(),sys.version.splitlines()[0])
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines()if 'model name' in l))
+          src=inspect.getsource(cli.transform_sequence)
+          args=SimpleNamespace(transform='nucleotide',no_output=False,complement=False,reverse=False)
+          prefix=src[:src.index("            others = '|'.join")]
+          suffix=src[src.index('        # Return the nucleotide counts'):]
+          def variant(lines):
+              ns={'delete':str.maketrans('','','ATCGN')}
+              exec(prefix+'\n'.join('            '+s for s in lines.splitlines())+'\n'+suffix,ns)
+              return ns['transform_sequence']
+          funcs=[original.transform_sequence,cli.transform_sequence]
+          funcs.append(variant("""extra = ss.translate(delete)
+          if extra.count(extra[0]) == len(extra):
+              others = f'{extra[0]}:{len(extra)}'
+          else:
+              others = '|'.join(f'{c}:{extra.count(c)}' for c in set(ss) if c not in 'ATCGN')"""))
+          funcs.append(variant("""extra = ss.translate(delete)
+          first = set(extra)
+          if len(first) > 1:
+              first = (c for c in set(ss) if c not in 'ATCGN')
+          others = '|'.join(f'{c}:{extra.count(c)}' for c in first)"""))
+          funcs.append(variant("""extra = ss.translate(delete)
+          symbols = set(extra)
+          if len(symbols) > 1:
+              symbols.update(c for c in 'ATCGN' if c in ss)
+              symbols = set(sorted(symbols, key=ss.index))
+          others = '|'.join(f'{c}:{extra.count(c)}' for c in symbols if c not in 'ATCGN')"""))
+          funcs.append(variant("""others = '|'.join([f'{c}:{ss.count(c)}' for c in set(ss) if c not in 'ATCGN'])"""))
+          rng=random.Random(82)
+          for i in range(1200):
+              seq=''.join(rng.choices('aACGTnRyn-?'[:rng.randrange(1,12)],k=rng.randrange(950)))
+              db={'s':Sequence('s',seq,start=1,end=len(seq))}
+              results=[f(args,db,'s')for f in funcs]
+              assert len(set(results))==1,results
+          print('MATCH 1200 cases including order')
+          def compare(label,seqs,n):
+              db={str(i):Sequence(str(i),s,start=1,end=len(s))for i,s in enumerate(seqs)}
+              def test(f):return [f(args,db,k)for k in db]
+              rows=[test(f) for f in funcs]
+              assert all(r==rows[0]for r in rows)
+              print('INPUT',label,len(db),sum(map(len,seqs)),rows[0][0][-110:].strip())
+              times=[[]for f in funcs]
+              nfunc=len(funcs)
+              for trial in range(-2,6):
+                  for j in range(nfunc):
+                      idx=(trial+j)%nfunc
+                      t=timeit.timeit(lambda:test(funcs[idx]),number=n)
+                      if trial>=0:times[idx].append(t*1000/n)
+              print('RESULT',label,'ms',*[round(statistics.median(t),5)for t in times])
+          for label,path,n in [('real-17','tests/data/chr17.hg19.part.fa',35),('real-16s','alignment.fa',60),('real-22','hg38.chr22.fasta',1)]:
+              with Fasta(path,as_raw=True)as db:
+                  compare(label,[str(db[k][:])for k in db.keys()],n)
+          for label,text in [('one-extra','T'*999999+'Y'),('low-ambiguity','ATCG'*249999+'YRWN'),('two-populous','T-YG'*250000),('one-gap-type','AT-G'*250000),('other-only','R'*1000000)]:
+              compare(label,[text],2)
+          PY
