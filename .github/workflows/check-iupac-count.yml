@@ -1,0 +1,131 @@
+name: Compare weighted GC counting on CPython and PyPy
+on:
+  push:
+    branches: ['verify/iupac-count-runtimes-75caec7']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.15','pypy3.11']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 75caec79d98165589aa433408b4b8ce860257792
+          fetch-depth: 0
+          persist-credentials: false
+          path: current
+      - name: Check commits
+        run: |
+          test "$(git -C current rev-parse HEAD)" = 75caec79d98165589aa433408b4b8ce860257792
+          test "$(git -C current rev-parse HEAD^)" = faf47462918177234dddae683726019fa48263dc
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original faf47462918177234dddae683726019fa48263dc
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Install and run sequence tests
+        working-directory: current
+        run: |
+          python -m pip install . pytest
+          python -m pytest -o addopts='' -q tests/test_sequence_class.py tests/test_reverse_sequence_coordinates.py
+      - name: Rotate upstream, candidate and experimental counting methods
+        working-directory: current
+        run: |
+          python -u - <<'PY'
+          import ast, gc, itertools, json, os, platform, random, re, statistics, subprocess, sys, time
+          from pathlib import Path
+          import pyfaidx
+          from pyfaidx import Sequence
+          assert Path(pyfaidx.__file__).resolve()==Path('pyfaidx/__init__.py').resolve()
+          print('ENV',platform.platform(),platform.python_version())
+          source=Path('pyfaidx/__init__.py').read_text()
+          def get_func(text):
+              fn=next(n for n in ast.walk(ast.parse(text)) if isinstance(n,ast.FunctionDef) and n.name=='gc_iupac')
+              fn.decorator_list=[]
+              scope=vars(pyfaidx).copy()
+              exec(compile(ast.Module(body=[fn],type_ignores=[]),'compare_block.py','exec'),scope)
+              return scope['gc_iupac']
+          old=get_func(subprocess.check_output(['git','show','HEAD^:pyfaidx/__init__.py'],text=True))
+          current=Sequence.gc_iupac.fget
+          key='block_size = 8192'
+          assert source.count(key)==1
+          print("CPU",next(x.strip() for x in Path('/proc/cpuinfo').read_text().splitlines() if x.startswith("model name")))
+          codes=b'SCGBVMRYKNHDATW'
+          groups=b'GGGBBNNNNNHHAAA'
+          trans=bytes.maketrans(codes,groups)
+          delete=bytes(i for i in range(128)if i not in codes)
+          table=bytes(dict(zip(codes,groups)).get(i,63) for i in range(256))
+          ascii_map=str.maketrans((codes+codes.lower()).decode(),(groups*2).decode())
+          def variants(body):
+              p=source.index('            # Uppercasing can turn')
+              q=source.index('        return (full +',p)
+              code=source[:p].replace('one_third = zero = 0','one_third = total = 0')+body+source[q:]
+              f=get_func(code)
+              f.__globals__.update(trans=trans,delete=delete,table=table)
+              return f
+          four="""            full += bases.count(b'G')
+                      two_thirds += bases.count(b'B')
+                      half += bases.count(b'N')
+                      one_third += bases.count(b'H')
+          """
+          trim=variants("            bases = str.encode(block, 'ascii', 'ignore').translate(trans, delete)\n"+four+"            total += len(bases)\n")
+          valid=variants("            bases = str.encode(block, 'ascii', 'ignore').translate(table)\n"+four+"            total += len(bases) - bases.count(b'?')\n")
+          text=variants("            bases = str.encode(block, 'ascii', 'ignore').translate(trans, delete).decode('ascii')\n"+four.replace("b'","'")+"            total += len(bases)\n")
+          explicit=variants("            bases = str.encode(block, 'ascii', 'ignore').translate(table).decode('ascii')\n"+four.replace("b'","'")+"            total += len(bases) - bases.count('?')\n")
+          ascii_only="""            if not str.isascii(block):
+                          block = str.encode(block, 'ascii', 'ignore').decode('ascii')
+          """
+          mark=variants(ascii_only+"            bases = str.translate(block, table)\n"+four.replace("b'","'")+"            total += len(bases) - bases.count('?')\n")
+          drop=variants(ascii_only+"            bases = str.translate(block, filtered)\n"+four.replace("b'","'")+"            total += len(bases)\n")
+          drop.__globals__.update(filtered=str.maketrans(codes.decode(),groups.decode(),delete.decode()))
+          funcs={'old':old,'current':current,'trim':trim,'valid':valid,'text':text,'explicit':explicit,'mark':mark}
+          print("ORDER",list(funcs))
+          fragment=Path('tests/data/chr17.hg19.part.fa').read_text().splitlines()[1]
+          assert len(fragment)==40000
+          rng=random.Random(2718)
+          def oracle(f,seq):
+              try:return f(seq).hex()
+              except Exception as exc:return type(exc).__name__
+          class RNA(str):
+              def upper(self):return str(self).upper().replace('U','T')
+          class Preserve(str):
+              def upper(self):return str(self)
+          for i in range(120):
+              word=''.join(rng.choices('ACGTNSMR.- agwvHU\u017f\u00df\u0131\U0001f331',k=rng.choice([0,1,21,8191,8192,8193,50000])))
+              seq=Sequence(seq=rng.choice([str,RNA,Preserve])(word))
+              ref=oracle(old,seq)
+              for k,f in funcs.items():assert oracle(f,seq)==ref,(k,i)
+          print('CONTROL 120 matched')
+          for label,size in [('small',20),('short',100),('mid',1000),('cross',8193),('fixture',40000),('gaps',40000),('codes',40000),('lower',40000)]:
+              seqs=[]
+              for i in range(12):
+                  sample=(fragment[i:]+fragment[:i])[:size]
+                  if label=='gaps':sample=sample.replace('A','-')
+                  if label=='codes':sample=''.join(rng.choices(codes.decode(),k=size))
+                  if label=='lower':sample=sample.lower()
+                  seqs.append(Sequence(seq=sample))
+              def run(f,n):
+                  for i in range(n):
+                      value=f(seqs[i%12])
+                  return value
+              n=max(12,min(3000,200000//size))
+              timings={f:[] for f in funcs}
+              for f in funcs.values():
+                  assert [oracle(old,s)for s in seqs]==[oracle(f,s)for s in seqs]
+                  run(f,n)
+              for i in range(16):
+                  order=list(funcs)
+                  rng.shuffle(order)
+                  for key in order:
+                      t=time.perf_counter()
+                      run(funcs[key],n)
+                      elapsed=time.perf_counter()-t
+                      if i>=4:timings[key].append(elapsed*1e6/n)
+              print('RESULT',label,[round(statistics.median(v),3)for v in timings.values()])
+          PY
