@@ -32,7 +32,10 @@ jobs:
           test "$(git -C fa rev-parse HEAD)" = e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
           test "$(git -C bio rev-parse HEAD)" = a8186738bec5b9ef488a0e2b014f45f231c270a9
           git -C bio worktree add --detach ../joined HEAD
-          python -m pip install ./fa
+          python -m pip install ./fa numpy 'setuptools>=74.1' wheel
+          for tree in bio joined; do
+            (cd "$tree" && python setup.py build_ext --inplace > ../"$tree"-build.log 2>&1) || { tail -30 "$tree"-build.log; exit 1; }
+          done
           python - <<'PY'
           from pathlib import Path
           file=Path('joined/Bio/bgzf.py')
@@ -41,13 +44,13 @@ jobs:
           j=t.index('    def readline(',i)
           s=t[i:j]
           assert s.count('result += data')==2
-          s=s.replace('result = "" if self._text else b""','parts = []')
-          s=s.replace('result += data\n                break','if not parts:\n                    return data\n                parts.append(data)\n                break')
-          s=s.replace('result += data','parts.append(data)').replace('return result','return ("" if self._text else b"").join(parts)')
+          s=s.replace('result = "" if self._text else b""','parts = None')
+          s=s.replace('result += data\n                break','if parts is None:\n                    return data\n                parts.append(data)\n                break')
+          s=s.replace('result += data','if data:\n                    if parts is None:\n                        parts = []\n                    parts.append(data)').replace('return result','empty = "" if self._text else b""\n        return empty if parts is None else empty.join(parts)')
           file.write_text(t[:i]+s+t[j:])
           PY
-          git -C joined diff --check
-          git -C joined diff
+          git -C joined diff --check -- Bio/bgzf.py
+          git -C joined diff -- Bio/bgzf.py
           python --version
           lscpu | grep 'Model name'
       - name: Check native BGZF tests on both trees
@@ -164,7 +167,7 @@ jobs:
               spec.loader.exec_module(m)
               mods.append(m)
           for mode in ('rb','rt'):
-              for n in (4,150,8192,65536,1048576):
+              for n in (4,150,8192,65535,65536,65537,1048576):
                   loops=min(200000,4194304//n)
                   samples=[[],[]]
                   with mods[0].BgzfReader('chr.fa.gz',mode=mode) as a,mods[1].BgzfReader('chr.fa.gz',mode=mode)as b:
