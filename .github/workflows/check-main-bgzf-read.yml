@@ -1,0 +1,187 @@
+name: Check indexed BGZF reads against Biopython master
+on:
+  push:
+    branches: ['verify/bg-main-a818673']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+          path: fa
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: biopython/biopython
+          ref: a8186738bec5b9ef488a0e2b014f45f231c270a9
+          path: bio
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check sources and modify only BgzfReader.read on the runner
+        run: |
+          test "$(git -C fa rev-parse HEAD)" = e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+          test "$(git -C bio rev-parse HEAD)" = a8186738bec5b9ef488a0e2b014f45f231c270a9
+          git -C bio worktree add --detach ../joined HEAD
+          python -m pip install ./fa
+          python - <<'PY'
+          from pathlib import Path
+          file=Path('joined/Bio/bgzf.py')
+          t=file.read_text()
+          i=t.index('    def read(self, size=-1):',t.index('class BgzfReader'))
+          j=t.index('    def readline(',i)
+          s=t[i:j]
+          assert s.count('result += data')==2
+          s=s.replace('result = "" if self._text else b""','parts = []')
+          s=s.replace('result += data\n                break','if not parts:\n                    return data\n                parts.append(data)\n                break')
+          s=s.replace('result += data','parts.append(data)').replace('return result','return ("" if self._text else b"").join(parts)')
+          file.write_text(t[:i]+s+t[j:])
+          PY
+          git -C joined diff --check
+          git -C joined diff
+          python --version
+          lscpu | grep 'Model name'
+      - name: Check native BGZF tests on both trees
+        run: |
+          for tree in bio joined; do
+            (cd "$tree/Tests" && PYTHONPATH=.. python -m unittest test_bgzf)
+          done
+      - name: Compare binary and text read positions, exceptions, seeks, partial and empty blocks
+        run: |
+          PYTHONPATH=bio python - <<'PY'
+          from Bio import bgzf
+          from pathlib import Path
+          import importlib.util,io,random
+          def load(tree):
+              spec=importlib.util.spec_from_file_location(tree,tree+'/Bio/bgzf.py')
+              m=importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(m)
+              return m
+          versions=[load(x) for x in ('bio','joined')]
+          rng=random.Random(9118)
+          raw=bytes(range(256))*2048
+          with bgzf.BgzfWriter('probe.bgz','wb')as w:
+              for pos in range(0,len(raw),17613):
+                  w.write(raw[pos:pos+17613])
+                  w.flush()
+                  if not pos:w.flush()
+          data=Path('probe.bgz').read_bytes()
+          total=0
+          for mode in ('rb','rt'):
+              target=raw if mode=='rb' else raw.decode('latin-1')
+              for cache in (1,100):
+                  a,b=[m.BgzfReader(fileobj=io.BytesIO(data),mode=mode,max_cache=cache) for m in versions]
+                  for offset in [0,1,17612,17613,17614,len(raw)-1,len(raw)]+[rng.randrange(len(raw))for _ in range(80)]:
+                      for r in (a,b):
+                          r.seek(0)
+                          assert r.read(offset)==target[:offset]
+                      assert a.tell()==b.tell()
+                      position=a.tell()
+                      for n in (-1,0,1,4,17613,65536,len(raw)+1):
+                          values=[]
+                          for r in (a,b):
+                              r.seek(position)
+                              if n<0:
+                                  try:r.read(n)
+                                  except NotImplementedError as e:values.append(str(e))
+                                  else:raise AssertionError('negative size')
+                              else:values.append(r.read(n))
+                          assert values[0]==values[1] and type(values[0]) is type(values[1]) and a.tell()==b.tell()
+                          if n>=0:assert values[0]==target[offset:offset+n]
+                          total+=1
+          print('MATCH',total,'binary/text read sizes and positions with two cache sizes')
+          PY
+      - name: Prepare the same indexed chr22 with baseline library
+        run: |
+          curl --retry 3 -fsSL https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o chr.fa
+          test "$(stat -c %s chr.fa)" = 51326778
+          PYTHONPATH=bio python - <<'PY'
+          import pyfaidx
+          from Bio import bgzf
+          with bgzf.BgzfWriter('chr.fa.gz','wb') as out,open('chr.fa','rb') as f:
+              for chunk in iter(lambda:f.read(65536),b''):out.write(chunk)
+          with pyfaidx.Fasta('chr.fa.gz')as db:print('INPUT',list(db.keys()))
+          PY
+      - name: Compare complete reads with fresh processes and peak memory separately
+        run: |
+          cat > measure.py <<'PY'
+          from Bio import bgzf
+          from pathlib import Path
+          import sys,time,resource,tracemalloc,json,pyfaidx
+          tree,mode=sys.argv[1:]
+          assert Path(bgzf.__file__).samefile(tree+'/Bio/bgzf.py')
+          if mode=='trace':tracemalloc.start()
+          t=time.perf_counter_ns()
+          with pyfaidx.Fasta('chr.fa.gz') as db:
+              s=db[next(iter(db.keys()))][:].seq
+          elapsed=(time.perf_counter_ns()-t)*1e-6
+          rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
+          peak=tracemalloc.get_traced_memory()[1]/2**20 if mode=='trace' else 0
+          with open('chr.fa')as f:
+              next(f)
+              assert s==''.join(line.strip() for line in f)
+          print(json.dumps([elapsed,rss,peak]))
+          PY
+          python -u - <<'PY'
+          import json,os,sys,subprocess,statistics
+          from pathlib import Path
+          paths=[Path('chr.fa.gz'+x)for x in ('.fai','.gzi')]
+          stamps=[p.stat().st_mtime_ns for p in paths]
+          times=[[],[]]
+          rss=[[],[]]
+          for i in range(8):
+              for j in (i%2,1-i%2):
+                  tree=('bio','joined')[j]
+                  mode='trace' if i==7 else 'time'
+                  args=[sys.executable,'measure.py',tree,mode]
+                  t,r,p=json.loads(subprocess.check_output(args,env=dict(os.environ,PYTHONPATH=tree,PYTHONWARNINGS='ignore')))
+                  if mode=='trace':print('TRACE',tree,round(p,3),'MiB')
+                  elif i:
+                      times[j].append(t)
+                      rss[j].append(r)
+          assert stamps==[p.stat().st_mtime_ns for p in paths]
+          med=statistics.median
+          print('SAMPLES full',[[round(x,3)for x in row]for row in times])
+          print('RESULT full ms',*map(med,times),'peak process MiB',*map(med,rss),'wins',sum(x>y for x,y in zip(*times)),len(times[0]))
+          PY
+      - name: Time repeated reads within and across blocks, binary and text
+        run: |
+          PYTHONPATH=bio python -u - <<'PY'
+          import importlib.util,time,statistics
+          mods=[]
+          for tree in ('bio','joined'):
+              spec=importlib.util.spec_from_file_location(tree,tree+'/Bio/bgzf.py')
+              m=importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(m)
+              mods.append(m)
+          for mode in ('rb','rt'):
+              for n in (4,150,8192,65536,1048576):
+                  loops=min(200000,4194304//n)
+                  samples=[[],[]]
+                  with mods[0].BgzfReader('chr.fa.gz',mode=mode) as a,mods[1].BgzfReader('chr.fa.gz',mode=mode)as b:
+                      for i in range(14):
+                          for j in (i%2,1-i%2):
+                              r=(a,b)[j]
+                              r.seek(0)
+                              read=r.read
+                              start=time.perf_counter_ns()
+                              for k in range(loops):last=read(n)
+                              if i>=2:samples[j].append((time.perf_counter_ns()-start)/loops)
+                          assert a.tell()==b.tell() and len(last)==n
+                  x,y=map(statistics.median,samples)
+                  print('RESULT stream',mode,n,loops,'ns',round(x,1),round(y,1),'change%',round(100*(y/x-1),2),'wins',sum(a>b for a,b in zip(*samples)))
+          PY
+      - name: Verify module examples on both trees
+        run: |
+          for tree in bio joined; do
+            (cd "$tree/Tests" && PYTHONPATH=.. python -m doctest -o ELLIPSIS ../Bio/bgzf.py)
+          done
