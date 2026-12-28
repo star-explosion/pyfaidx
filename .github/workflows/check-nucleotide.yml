@@ -1,0 +1,175 @@
+name: Compare nucleotide transform counts and CLI times
+on:
+  push:
+    branches: ['verify/cli-nucleotide-e4d356f']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.15', '3.14']
+        os: [ubuntu-latest, windows-latest]
+        include:
+          - {os: ubuntu-latest, python-version: '3.13'}
+          - {os: ubuntu-latest, python-version: '3.12'}
+          - {os: ubuntu-latest, python-version: '3.11'}
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          ref: db5d903f370a17c014cdd0844056b98d50c0065a
+      - name: Verify candidate and upstream
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = db5d903f370a17c014cdd0844056b98d50c0065a
+          test "$(git rev-parse HEAD^)" = e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+          git log -2 --format=%H
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          
+      - name: setup python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+        
+      - name: upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: pip install development dependencies
+        run: |
+          python -m pip install cython
+          python -m pip install -r dev-requirements.txt
+          
+      - name: install pysam under Linux
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        run: python -m pip install pysam
+          
+      - name: install pyfaidx from current branch
+        run: python -m pip install .
+        
+      - name: download test data
+        run: python tests/data/download_gene_fasta.py
+        
+      - name: run pyfaidx tests
+        run: |
+          python -c "import platform, sys, pyfaidx, pathlib; print('ENV',sys.version,platform.machine(),pyfaidx.__file__); assert pathlib.Path(pyfaidx.__file__).resolve()==pathlib.Path('pyfaidx/__init__.py').resolve()"
+          pytest --cov=pyfaidx --cov-report=xml tests
+  nucleotide:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.15','pypy3.11']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: db5d903f370a17c014cdd0844056b98d50c0065a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Verify changes and install
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = db5d903f370a17c014cdd0844056b98d50c0065a
+          test "$(git rev-parse HEAD^)" = e4d356f4c69b4a5ecb5e37828eb90768f63b2e66
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'pyfaidx/cli.py\ntests/test_faidx.py')"
+          git show HEAD^:pyfaidx/cli.py > original.py
+          python -m pip install .
+      - name: Compare exact output order with the original and check counts independently
+        run: |
+          set -eu
+          for seed in 0 17 331; do
+            PYTHONHASHSEED="$seed" python -u - <<'PY'
+          import os, collections, itertools, random
+          from types import SimpleNamespace
+          from pathlib import Path
+          import original
+          from pyfaidx import cli, Sequence
+          assert Path(cli.__file__).resolve()==Path('pyfaidx/cli.py').resolve()
+          r=random.Random(83)
+          seqs=['','t','X','AaT','-','n','yY-?','Straße','GTéπN','...','\u0131Aŕ']
+          for n in range(5):
+              seqs.extend(map(''.join,itertools.product('aTgCNr-',repeat=n)))
+          for alphabet in ('AaTtGgCcNn','acgtNRYSWKMBDHVX?u.-','aT', 'N-'):
+              seqs.extend(''.join(r.choices(alphabet,k=r.randrange(1,1200)))for _ in range(320))
+          count=0
+          for i,seq in enumerate(seqs):
+              db={'test':Sequence('test',seq,start=1,end=len(seq))}
+              args=SimpleNamespace(transform='nucleotide',no_output=False,complement=False,reverse=False)
+              for rev in (False,True):
+                  args.reverse=rev
+                  a=original.transform_sequence(args,db,'test')
+                  b=cli.transform_sequence(args,db,'test')
+                  assert a==b,(seq,a,b)
+                  fields=b.rstrip('\n').split('\t')
+                  freq=collections.Counter(seq.upper())
+                  assert list(map(int,fields[3:8]))==[freq.pop(c,0)for c in 'ATCGN']
+                  expected=sorted(f'{c}:{n}' for c,n in freq.items())
+                  assert (sorted(fields[8].split('|')) if fields[8]!='0' else [])==expected
+                  count+=1
+          print('MATCH',os.getenv('PYTHONHASHSEED'),count,'rows with exact order and independent counts')
+          PY
+          done
+      - name: Get public chromosome and alignment data
+        run: |
+          set -eu
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/ddarriba/modeltest/1066356b984100897b8bd38ac771c5c950984c01/example-data/dna/gusanos16S.mafft.fas -o alignment.fa
+      - name: Time cli.main on already indexed inputs
+        run: |
+          PYTHONHASHSEED=71 python -u - <<'PY'
+          import io, contextlib, sys, statistics, time, platform, random, gc
+          from pathlib import Path
+          from collections import Counter
+          import original
+          from pyfaidx import cli, Fasta
+          print('ENV',platform.python_implementation(),sys.version.splitlines()[0])
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines()if 'model name' in l))
+          def timed(fn,argv):
+              buf=io.StringIO()
+              with contextlib.redirect_stdout(buf):
+                  t=time.perf_counter_ns()
+                  fn(argv)
+                  dt=(time.perf_counter_ns()-t)/1e6
+              return dt,buf.getvalue()
+          fixture='tests/data/chr17.hg19.part.fa'
+          rng=random.Random(123)
+          for name,text in [('polyN','N'*1000000),('mixed',''.join(rng.choices('ACGTN-ry',k=1000000))),('one-other','T'*999999+'Y')]:
+              Path(name+'.fa').write_text('>synthetic\n'+text+'\n')
+          for file,mode in [(fixture,'whole'),(fixture,'windows'),('alignment.fa','alignment'),('polyN.fa','polyN'),('mixed.fa','mixed'),('one-other.fa','one-other'),('hg38.chr22.fasta','chromosome')]:
+              with Fasta(file)as db:
+                  regions=[]
+                  if mode=='windows':
+                      name=next(iter(db.keys()))
+                      regions=[f'{name}:{i}-{i+149}'for i in range(1,35001,35)]
+                  print('INPUT',mode,len(db.keys()),sum(len(db[k])for k in db.keys()),len(regions))
+              argv=['--transform','nucleotide',file]+regions
+              sample=[[],[]]
+              runs=8 if mode=='chromosome' else 14
+              for rep in range(-2,runs):
+                  pair={}
+                  for i in ([0,1]if rep%2 else [1,0]):
+                      gc.collect()
+                      elapsed,pair[i]=timed((original.main,cli.main)[i],argv)
+                      if rep>=0:sample[i].append(elapsed)
+                  assert pair[0]==pair[1] and len(pair[0].splitlines())>1
+              before,after=map(statistics.median,sample)
+              print('RESULT',mode,runs,round(before,4),round(after,4),'ms, saved %',round(100*(1-after/before),2),'wins',sum(a>b for a,b in zip(*sample)))
+          PY
