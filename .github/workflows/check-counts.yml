@@ -1,0 +1,113 @@
+name: Compare nucleotide counts on ambiguous and aligned inputs
+on:
+  push:
+    branches: ['verify/nucleotide-gaps-d5a5861']
+permissions:
+  contents: read
+jobs:
+  nucleotide:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.15','pypy3.11']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d5a58613acc5b8d5d47416aafd0fd39519ff19c5
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Verify changes and install
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = d5a58613acc5b8d5d47416aafd0fd39519ff19c5
+          test "$(git rev-parse HEAD^)" = 14768dd126aa9f65755126eb6916f53bc1068fb6
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'pyfaidx/cli.py\ntests/test_faidx.py')"
+          git show HEAD^:pyfaidx/cli.py > original.py
+          python -m pip install .
+      - name: Get public chromosome and alignment data
+        run: |
+          set -eu
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/ddarriba/modeltest/1066356b984100897b8bd38ac771c5c950984c01/example-data/dna/gusanos16S.mafft.fas -o alignment.fa
+      - name: Compare transform methods on loaded sequences
+        run: |
+          PYTHONHASHSEED=71 python -u - <<'PY'
+          import itertools,random,os,statistics,timeit,platform,sys
+          import original
+          from pyfaidx import cli,Fasta,Sequence
+          from types import SimpleNamespace
+          from pathlib import Path
+          import inspect
+          print('ENV',platform.python_implementation(),sys.version.splitlines()[0])
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines()if 'model name' in l))
+          src=inspect.getsource(cli.transform_sequence)
+          args=SimpleNamespace(transform='nucleotide',no_output=False,complement=False,reverse=False)
+          prefix=src[:src.index("            others = '|'.join")]
+          suffix=src[src.index('        # Return the nucleotide counts'):]
+          def variant(lines):
+              ns={'other':re.compile('[^ATCGN]')}
+              exec(prefix+'\n'.join('            '+s for s in lines.splitlines())+'\n'+suffix,ns)
+              return ns['transform_sequence']
+          funcs=[original.transform_sequence,cli.transform_sequence]
+          import re
+          fallback="    others = '|'.join(f'{c}:{ss.count(c)}' for c in set(ss) if c not in 'ATCGN')"
+          gap="gaps = ss.count('-')\nif gaps == len(ss) - (A + T + C + G + N):\n    others = f'-:{gaps}'\nelse:\n"+fallback
+          single="c = other.search(ss)[0]\nn = ss.count(c)\nif n == len(ss) - (A + T + C + G + N):\n    others = f'{c}:{n}'\nelse:\n"+fallback
+          funcs.extend([variant(gap),variant(single)])
+          print('CONTROL original current gap single')
+          rng=random.Random(82)
+          for i in range(1200):
+              seq=''.join(rng.choices('aACGTnRyn-?'[:rng.randrange(1,12)],k=rng.randrange(950)))
+              db={'s':Sequence('s',seq,start=1,end=len(seq))}
+              results=[f(args,db,'s')for f in funcs]
+              assert len(set(results))==1,results
+          print('MATCH 1200 cases including order')
+          def compare(label,seqs,n):
+              db={str(i):Sequence(str(i),s,start=1,end=len(s))for i,s in enumerate(seqs)}
+              def test(f):return [f(args,db,k)for k in db]
+              rows=[test(f) for f in funcs]
+              assert all(r==rows[0]for r in rows)
+              print('INPUT',label,len(db),sum(map(len,seqs)),rows[0][0][-110:].strip())
+              times=[[]for f in funcs]
+              nfunc=len(funcs)
+              for trial in range(-4,12):
+                  for j in range(nfunc):
+                      idx=(trial+j)%nfunc
+                      t=timeit.timeit(lambda:test(funcs[idx]),number=n)
+                      if trial>=0:times[idx].append(t*1000/n)
+              print('RESULT',label,'ms',*[round(statistics.median(t),5)for t in times])
+          for label,path,n in [('real-17','tests/data/chr17.hg19.part.fa',35),('real-16s','alignment.fa',60),('real-22','hg38.chr22.fasta',1)]:
+              with Fasta(path,as_raw=True)as db:
+                  compare(label,[str(db[k][:])for k in db.keys()],n)
+          for label,text in [('one-extra','T'*999999+'Y'),('low-ambiguity','ATCG'*249999+'YRWN'),('two-populous','T-YG'*250000),('one-gap-type','AT-G'*250000),('other-only','R'*1000000),('last-gap','T'*999999+'-'),('mixed','ATCGYN--'*125000)]:
+              compare(label,[text],2)
+          import io,gc,contextlib,time
+          for filename in ['alignment.fa','tests/data/chr17.hg19.part.fa']:
+              def run(i):
+                  cli.transform_sequence=funcs[i]
+                  buf=io.StringIO()
+                  with contextlib.redirect_stdout(buf):
+                      start=time.perf_counter_ns()
+                      cli.main(['--transform','nucleotide',filename])
+                      dt=time.perf_counter_ns()-start
+                  return dt/1e6,buf.getvalue()
+              times=[[]for _ in funcs]
+              for rep in range(-8,32):
+                  outs=[]
+                  for j in range(4):
+                      i=(rep+j)%4
+                      gc.collect()
+                      dt,out=run(i)
+                      if rep>=0:times[i].append(dt)
+                      outs.append(out)
+                  assert len(set(outs))==1 and len(outs[0].splitlines())>1
+              print('RESULT cli',filename,'ms',*[round(statistics.median(t),5) for t in times])
+          PY
