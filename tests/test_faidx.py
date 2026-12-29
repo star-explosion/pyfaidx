@@ -305,6 +305,35 @@ def test_faidx_cli_transform_nucleotides():
     os.remove(temp_fasta.name)
     os.remove(transform_table.name)
 
+@pytest.mark.parametrize('suffix, expected', [
+    ('----', ['-:4']),
+    ('RrY-', ['-:1', 'R:2', 'Y:1']),
+])
+def test_nucleotide_counts_with_gaps(tmp_path, capsys, suffix, expected):
+    fasta = tmp_path / 'mixed.fa'
+    fasta.write_text(f'>mixed\naAtcGnn{suffix}\n')
+    main(['--transform', 'nucleotide', str(fasta)])
+    row = capsys.readouterr().out.splitlines()[1].split('\t')
+    assert row[:-1] == ['mixed', '1', '11', '2', '1', '1', '1', '2']
+    assert sorted(row[-1].split('|')) == expected
+
+
+@pytest.mark.parametrize('seq, bases, others', [
+    ('N' * 8191 + 'r' + 'T' * 8191 + 'R' + 'N' * 8192 + 'y-rX.x',
+     [0, 8191, 0, 0, 16383], {'R': 3, 'Y': 1, '-': 1, 'X': 2, '.': 1}),
+    # The last base can change how set(seq.upper()) orders the other symbols.
+    ('aRyX' * 2048 + 'T', [2048, 1, 0, 0, 0], {'R': 2048, 'Y': 2048, 'X': 2048}),
+], ids=['late-extra', 'late-canonical'])
+def test_nucleotide_counts_across_blocks(tmp_path, capsys, seq, bases, others):
+    fasta = tmp_path / 'blocks.fa'
+    fasta.write_text(f'>blocks\n{seq}\n')
+    main(['--transform', 'nucleotide', str(fasta)])
+    row = capsys.readouterr().out.splitlines()[1].split('\t')
+    assert row[:3] == ['blocks', '1', str(len(seq))]
+    assert list(map(int, row[3:8])) == bases
+    assert row[-1].split('|') == [f'{c}:{others[c]}' for c in set(seq.upper()) if c in others]
+
+
 def test_faidx_cli_transform_transposed():
     """Test that the CLI can transform sequences to transposed format."""
     with NamedTemporaryFile(delete=False) as temp_fasta:

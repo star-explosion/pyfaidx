@@ -6,7 +6,6 @@ import os
 import sys
 import re
 from pyfaidx import Fasta, wrap_sequence, FetchError, ucsc_split, bed_split, get_valid_filename
-from collections import defaultdict
 from operator import itemgetter
 from heapq import nlargest
 from itertools import repeat
@@ -214,19 +213,32 @@ def transform_sequence(args, fasta, name, start=None, end=None, reverse_compleme
         s = s.reverse
     if args.transform == 'nucleotide':
         ss = str(s).upper()
-        nucs = defaultdict(int)
-        nucs.update([(c, ss.count(c)) for c in set(ss)])
-        A = nucs.pop('A', 0)
-        T = nucs.pop('T', 0)
-        C = nucs.pop('C', 0)
-        G = nucs.pop('G', 0)
-        N = nucs.pop('N', 0)
-        # If there are other nucleotides, we will report them as well
-        # Set others to 0 if no other nucleotides are present
-        if not nucs:
+        counts = {c: ss.count(c) for c in 'ATCGN'}
+        A, T, C, G, N = counts.values()
+        extra = len(ss) - (A + T + C + G + N)
+        if not extra:
             others = 0
+        elif '-' in ss and ss.count('-') == extra:
+            others = f'-:{extra}'
         else:
-            others = '|'.join([':'.join((k, str(v))) for k, v in nucs.items()])
+            # Count each extra symbol over the whole sequence when first seen.
+            # Even a late A/T/C/G/N can change the order of set(ss), so stop
+            # only when the symbols seen so far account for every character.
+            block_size = 8192
+            symbols = set()
+            seen = {}
+            for offset in range(0, len(ss), block_size):
+                block = ss[offset:offset + block_size]
+                new = block.translate(seen) if seen else block
+                if not new:
+                    continue
+                symbols.update(new)
+                for c in symbols.difference(counts):
+                    counts[c] = ss.count(c)
+                if sum(counts[c] for c in symbols) == len(ss):
+                    break
+                seen = dict.fromkeys(map(ord, symbols))
+            others = '|'.join(f'{c}:{counts[c]}' for c in symbols if c not in 'ATCGN')
         # Return the nucleotide counts in a tab-separated format
         return '{sname}\t{sstart}\t{send}\t{A}\t{T}\t{C}\t{G}\t{N}\t{others}\n'.format(sname=s.name, sstart=s.start, send=s.end, **locals())
     elif args.transform == 'transposed':
