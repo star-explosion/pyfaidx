@@ -1,0 +1,74 @@
+name: Reproduce weighted GC in one command using the bundled chr17 sample
+on:
+  push:
+    branches: ['verify/iupac-timeit-28988bd']
+permissions:
+  contents: read
+jobs:
+  timeit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 28988bdc0ced39b79e79b24400b603aebc4f2acf
+          path: current
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+      - name: Verify both checkouts and use the same installed dependencies
+        run: |
+          set -euo pipefail
+          test "$(git -C current rev-parse HEAD)" = 28988bdc0ced39b79e79b24400b603aebc4f2acf
+          test "$(git -C current rev-parse HEAD^)" = 14768dd126aa9f65755126eb6916f53bc1068fb6
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original HEAD^
+          cmp {original,current}/tests/data/chr17.hg19.part.fa
+          python -m pip install ./current pytest coverage
+          python --version
+          grep -m1 'model name' /proc/cpuinfo
+      - name: Verify gc_iupac regression cases and measure branch coverage in the method
+        working-directory: current
+        run: |
+          set -euo pipefail
+          python -m coverage run --branch -m pytest -q -o addopts='' tests/test_sequence_class.py -k gc_iupac
+          python -m coverage json --include='pyfaidx/__init__.py'
+          python - <<'PY'
+          import json
+          f = json.load(open('coverage.json'))['files']['pyfaidx/__init__.py']['functions']['Sequence.gc_iupac']
+          print('COVERAGE', f['summary'], f['missing_lines'], f['missing_branches'])
+          assert f['summary']['num_statements'] > 0 and f['summary']['num_branches'] > 0
+          PY
+      - name: Check against independent base counts and warm up the index
+        run: |
+          set -euo pipefail
+          for version in original current; do
+            (cd "$version" && python - <<'PY'
+          from pathlib import Path
+          import pyfaidx
+          assert Path(pyfaidx.__file__).samefile('pyfaidx/__init__.py')
+          path = 'tests/data/chr17.hg19.part.fa'
+          name, text = Path(path).read_text().splitlines()
+          assert name == '>chr17' and len(text) == 40000 and set(text.upper()) == set('ACGT')
+          with pyfaidx.Fasta(path) as f:
+              seq = f['chr17'][:]
+              assert seq.seq == text
+              count = sum(x in 'GgCc' for x in text)
+              assert count == 22048
+              assert seq.gc_iupac == count / len(text)
+              print('CHECK', pyfaidx.__file__, len(text), count, seq.gc_iupac)
+          PY
+            )
+          done
+      - name: Read 40000 bases from an open index and compute weighted GC
+        run: |
+          set -euo pipefail
+          for version in original current current original original current current original; do
+            (
+              cd "$version"
+              echo "VERSION $version"
+              python -m timeit -n 300 -r 7 -s "from pyfaidx import Fasta; f=Fasta('tests/data/chr17.hg19.part.fa')" "f['chr17'][:].gc_iupac"
+            )
+          done
