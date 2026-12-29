@@ -1,0 +1,103 @@
+name: Check GC on empirical Pedicularis genotype matrices
+on:
+  push:
+    branches: [verify/plant-gc-28988bd]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14", "pypy3.11"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 28988bdc0ced39b79e79b24400b603aebc4f2acf
+          path: current
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify base, diff and package metadata
+        run: |
+          git -C current log -2 --format='%H %s'
+          test "$(git -C current rev-parse HEAD)" = 28988bdc0ced39b79e79b24400b603aebc4f2acf
+          test "$(git -C current rev-parse HEAD^)" = 14768dd126aa9f65755126eb6916f53bc1068fb6
+          git -C current diff --check HEAD^ HEAD
+          git -C current worktree add --detach ../original HEAD^
+          python -m pip install ./current
+      - name: Read the pinned Yu-Eaton-Ree GBS alignments
+        run: |
+          url=https://raw.githubusercontent.com/dereneaton/pedicularis-WB-GBS/bb068f11554598dc20f13a34b603f0c1d1776319
+          for group in min10 min4; do
+            stem="${group}_c85d5f2h5"
+            for suffix in .u.snps .snps ""; do
+              if [ "$group" = min4 ] && [ -z "$suffix" ]; then continue; fi
+              curl -fsSL --retry 3 "$url/${stem}_outfiles/${stem}${suffix}.phy" -o "${group}${suffix}.phy"
+            done
+          done
+      - name: Check values and compare indexed FASTA scans
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          from collections import Counter
+          import math,statistics,platform,timeit
+          import original.pyfaidx as before
+          import current.pyfaidx as after
+          for mod,folder in ((before,"original"),(after,"current")):
+              assert Path(mod.__file__).samefile(folder+"/pyfaidx/__init__.py")
+              print("ENV",mod.__file__,platform.python_implementation(),platform.python_version())
+          print("CPU",next(s for s in Path("/proc/cpuinfo").read_text().splitlines() if "model name" in s))
+          bases=dict(A="A",T="T",G="G",C="C",M="AC",R="AG",W="AT",S="CG",Y="CT",K="GT",V="ACG",H="ACT",D="AGT",B="CGT",N="ACGT")
+          sixths={k:6*sum(t in "GC" for t in v)//len(v) for k,v in bases.items()}
+          def compute(prepared):
+              return [s.gc_iupac for s in prepared]
+          def reopen(mod):
+              with mod.Fasta(str(path),rebuild=False) as db:
+                  return [db[key][:].gc_iupac for key in db.keys()]
+          for file,expected in [("min10.u.snps",87800),("min10.snps",507129),("min4.u.snps",896937),("min4.snps",4424217),("min10",7158250)]:
+              source=Path(file+".phy")
+              assert source.stat().st_size==expected
+              rows=[line.split() for line in source.read_text("ascii").splitlines() if line.strip()]
+              n,length=map(int,rows[0])
+              print("HEADER",file,n,length,len(rows)-1,Counter(map(len,rows[1:])))
+              assert n==len(rows)-1 and all(len(row)==2 and len(row[1])==length for row in rows[1:])
+              items=rows[1:]
+              assert len({name for name,s in items})==n
+              counts=Counter("".join(s for _,s in items).upper())
+              print("INPUT",file,n,length,dict(counts))
+              print("FRACTION",file,"ambiguity_ex_N",round(sum(counts[c] for c in "MRYWSKVHDB")/sum(counts.values()),6),"N",round(counts["N"]/sum(counts.values()),6))
+              reference=[]
+              for _,seq in items:
+                  c=Counter(seq.upper())
+                  valid=sum(c[b] for b in bases)
+                  assert valid
+                  reference.append(sum(c[b]*v for b,v in sixths.items())/(valid*6))
+              path=Path(file+".fa")
+              path.write_text("".join(">"+k+"\n"+s+"\n" for k,s in items),encoding="ascii")
+              with before.Fasta(str(path)) as db:
+                  assert list(db.keys())==[k for k,_ in items]
+                  assert [db[key][:].seq for key in db.keys()]==[s for k,s in items]
+              for label in ("gc","read"):
+                  work=[]
+                  for mod in (before,after):
+                      prepared=[mod.Sequence(seq=s) for k,s in items]
+                      work.append((lambda data=prepared:compute(data)) if label=="gc" else (lambda m=mod:reopen(m)))
+                  a,b=[f() for f in work]
+                  assert len(a)==len(b)==n and [x.hex() for x in a]==[x.hex() for x in b]
+                  assert all(math.isclose(x,y,rel_tol=1e-14,abs_tol=1e-15) for x,y in zip(a,reference))
+                  print("MATCH",file,label,len(a))
+                  repeats=max(1,450000//(n*length))
+                  samples=[[],[]]
+                  for i in range(14):
+                      for j in (i%2,1-i%2):
+                          t=timeit.timeit(work[j],number=repeats)*1e3/repeats
+                          if i>=2: samples[j].append(t)
+                  old,new=map(statistics.median,samples)
+                  print("MODE",file,label,repeats,round(old,4),round(new,4),round(old/new,3),sum(x>y for x,y in zip(*samples)))
+                  print("RAW",file,label,samples)
+          PY
