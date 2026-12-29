@@ -6,7 +6,6 @@ import os
 import sys
 import re
 from pyfaidx import Fasta, wrap_sequence, FetchError, ucsc_split, bed_split, get_valid_filename
-from collections import defaultdict
 from operator import itemgetter
 from heapq import nlargest
 from itertools import repeat
@@ -214,19 +213,25 @@ def transform_sequence(args, fasta, name, start=None, end=None, reverse_compleme
         s = s.reverse
     if args.transform == 'nucleotide':
         ss = str(s).upper()
-        nucs = defaultdict(int)
-        nucs.update([(c, ss.count(c)) for c in set(ss)])
-        A = nucs.pop('A', 0)
-        T = nucs.pop('T', 0)
-        C = nucs.pop('C', 0)
-        G = nucs.pop('G', 0)
-        N = nucs.pop('N', 0)
-        # If there are other nucleotides, we will report them as well
-        # Set others to 0 if no other nucleotides are present
-        if not nucs:
+        A = ss.count('A')
+        T = ss.count('T')
+        C = ss.count('C')
+        G = ss.count('G')
+        N = ss.count('N')
+        extra = len(ss) - (A + T + C + G + N)
+        if not extra:
             others = 0
+        elif '-' in ss and ss.count('-') == extra:
+            others = f'-:{extra}'
         else:
-            others = '|'.join([':'.join((k, str(v))) for k, v in nucs.items()])
+            # Skip symbols seen in earlier blocks, keeping the same order of
+            # first insertions as set(ss) for the 'others' column.
+            block_size = 8192
+            symbols = set(ss[:block_size])
+            for offset in range(block_size, len(ss), block_size):
+                seen = {ord(c): None for c in symbols}
+                symbols.update(ss[offset:offset + block_size].translate(seen))
+            others = '|'.join(f'{c}:{ss.count(c)}' for c in symbols if c not in 'ATCGN')
         # Return the nucleotide counts in a tab-separated format
         return '{sname}\t{sstart}\t{send}\t{A}\t{T}\t{C}\t{G}\t{N}\t{others}\n'.format(sname=s.name, sstart=s.start, send=s.end, **locals())
     elif args.transform == 'transposed':
