@@ -6,7 +6,6 @@ import os
 import sys
 import re
 from pyfaidx import Fasta, wrap_sequence, FetchError, ucsc_split, bed_split, get_valid_filename
-from collections import defaultdict
 from operator import itemgetter
 from heapq import nlargest
 from itertools import repeat
@@ -214,8 +213,22 @@ def transform_sequence(args, fasta, name, start=None, end=None, reverse_compleme
         s = s.reverse
     if args.transform == 'nucleotide':
         ss = str(s).upper()
-        nucs = defaultdict(int)
-        nucs.update([(c, ss.count(c)) for c in set(ss)])
+        # Count each symbol over the whole sequence when we first see it.
+        # Insert symbols as set(ss) would, so the 'others' column stays in order.
+        block_size = 8192
+        symbols = set()
+        nucs = {}
+        seen = {}
+        for offset in range(0, len(ss), block_size):
+            block = ss[offset:offset + block_size]
+            new = block.translate(seen) if seen else block
+            if not new:
+                continue
+            symbols.update(new)
+            nucs = {c: nucs[c] if c in nucs else ss.count(c) for c in symbols}
+            if sum(nucs.values()) == len(ss):
+                break
+            seen = dict.fromkeys(map(ord, symbols))
         A = nucs.pop('A', 0)
         T = nucs.pop('T', 0)
         C = nucs.pop('C', 0)
