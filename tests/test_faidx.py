@@ -314,6 +314,22 @@ def test_faidx_cli_transform_nucleotide_others_sorted(tmp_path, capsys):
         'name\tstart\tend\tA\tT\tC\tG\tN\tothers\n'
         'test\t1\t17\t1\t1\t1\t1\t1\tB:1|D:1|H:1|K:1|M:3|R:1|S:1|V:1|W:1|Y:1\n')
 
+@pytest.mark.parametrize('seq, bases, others', [
+    ('aAtcGnn----', [2, 1, 1, 1, 2], '-:4'),
+    ('N' * 8191 + 'r' + 'T' * 8191 + 'R' + 'N' * 8192 + 'y-rX.x',
+     [0, 8191, 0, 0, 16383], '-:1|.:1|R:3|X:2|Y:1'),
+    ('y' * 8192 + 'A' * 8192 + 'bY', [8192, 0, 0, 0, 0], 'B:1|Y:8193'),
+], ids=['gaps', 'repeated-symbols', 'late-symbol'])
+def test_nucleotide_counts_across_blocks(tmp_path, capsys, seq, bases, others):
+    fasta = tmp_path / 'blocks.fa'
+    fasta.write_text(f'>blocks\n{seq}\n')
+    main(['--transform', 'nucleotide', str(fasta)])
+    row = capsys.readouterr().out.splitlines()[1].split('\t')
+    assert row[:3] == ['blocks', '1', str(len(seq))]
+    assert list(map(int, row[3:8])) == bases
+    assert row[8:] == [others]
+
+
 def test_faidx_cli_transform_transposed():
     """Test that the CLI can transform sequences to transposed format."""
     with NamedTemporaryFile(delete=False) as temp_fasta:
