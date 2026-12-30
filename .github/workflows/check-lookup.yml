@@ -1,0 +1,164 @@
+name: Compare three ways of finding the extra symbols in a FASTA block
+on:
+  push:
+    branches: ['verify/nucleotide-symbol-lookup-595684c']
+permissions:
+  contents: read
+jobs:
+  nucleotide:
+    if: github.repository == 'star-explosion/pyfaidx'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.15']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 595684ce65d268e03c94226cfeaa56e6db760168
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Verify changes and install
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 595684ce65d268e03c94226cfeaa56e6db760168
+          test "$(git rev-parse HEAD^)" = 7f1384be60cbd487da436ec822744222c9f49f04
+          git log -2 --format=%H
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'pyfaidx/cli.py\ntests/test_faidx.py')"
+          git show HEAD^:pyfaidx/cli.py > original.py
+          python -m pip install -q .
+          python - <<'PY'
+          from pathlib import Path
+          s=Path('pyfaidx/cli.py').read_text()
+          pattern='set(block).difference(nucs)'
+          assert s.count(pattern)==1
+          Path('remove_known.py').write_text(s.replace(pattern,'set(block.translate(dict.fromkeys(map(ord, nucs))))'))
+          Path('remove_common.py').write_text(s.replace(pattern,'set(block.translate(_common)).difference(nucs)')+'\n_common = str.maketrans("", "", "ATCGN")\n')
+          PY
+      - name: Compare exact output order with the original and check counts independently
+        run: |
+          set -eu
+          for seed in 0 17 331; do
+            PYTHONHASHSEED="$seed" python -u - <<'PY'
+          import os, collections, itertools, random
+          from types import SimpleNamespace
+          from pathlib import Path
+          import original
+          from pyfaidx import cli, Sequence
+          assert Path(cli.__file__).resolve()==Path('pyfaidx/cli.py').resolve()
+          import remove_common as previous, remove_known as counted
+          r=random.Random(83)
+          seqs=['','t','X','AaT','-','n','yY-?','Straße','GTéπN','...','\u0131Aŕ']
+          for n in range(5):
+              seqs.extend(map(''.join,itertools.product('aTgCNr-',repeat=n)))
+          for alphabet in ('AaTtGgCcNn','acgtNRYSWKMBDHVX?u.-','aT', 'N-'):
+              seqs.extend(''.join(r.choices(alphabet,k=r.randrange(1,1200)))for _ in range(320))
+          for n in [8191,8192,8193,16383,16384,16385,32768,65536]:
+              for prefix in ('n', 'at', 'RyN','-N', 'äΣaZ','YX.','A-NCTG','ıß'):
+                  for suffix in ('-.rRyYr?-', 'qZ.','éΣAΩë', 'T', 't'*16384+'BND.-M'):
+                      seqs.append((prefix*((n//len(prefix))+1))[:n]+suffix)
+          for length in [255,256,257,8191,8192,8193,16384,24576,32768]:
+              for chars in ['ATCGN', 'B', 'NRY.-Y', 'ACRGNXY-']:
+                  lead=(chars*(length//len(chars)+1))[:length]
+                  seqs.extend([lead+tail for tail in ['A' * 32768+'RCZ', 'Y-zy', 'N'*8192 + 'N'*8192 + 'ß.K']])
+          count=0
+          for i,seq in enumerate(seqs):
+              db={'test':Sequence('test',seq,start=1,end=len(seq))}
+              args=SimpleNamespace(transform='nucleotide',no_output=False,complement=False,reverse=False)
+              for rev in (False,True):
+                  args.reverse=rev
+                  a=original.transform_sequence(args,db,'test')
+                  b=cli.transform_sequence(args,db,'test')
+                  assert a==b==previous.transform_sequence(args,db,'test')==counted.transform_sequence(args,db,'test'),(seq[:50],a,b)
+                  fields=b.rstrip('\n').split('\t')
+                  freq=collections.Counter(seq.upper())
+                  assert list(map(int,fields[3:8]))==[freq.pop(c,0)for c in 'ATCGN']
+                  expected='|'.join(f'{c}:{freq[c]}'for c in sorted(freq)) or '0'
+                  assert fields[8]==expected
+                  count+=1
+          print('MATCH',os.getenv('PYTHONHASHSEED'),count,'rows with exact order and independent counts')
+          class Special(str):
+              def __getitem__(self, key):
+                  if key != slice(None, None):
+                      raise AssertionError("do not split overridden strings")
+                  return self
+              def upper(self):
+                  return super().upper()+'B_N'
+          from types import SimpleNamespace
+          args=SimpleNamespace(transform='nucleotide',no_output=False,complement=False,reverse=False)
+          for n in (12,8191,8192,8193,16384,65536):
+              special=Special('r'*n)
+              db={'test':Sequence('test',special,start=1,end=len(special))}
+              b=cli.transform_sequence(args,db,'test')
+              assert b==original.transform_sequence(args,db,'test') and b.endswith(f'B:1|R:{n}|_:1\n')
+          print('MATCH overridden upper and slice',os.getenv('PYTHONHASHSEED'))
+          PY
+          done
+      - name: Fetch pinned Pedicularis alignment
+        run: |
+          set -eu
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/dereneaton/pedicularis-WB-GBS/bb068f11554598dc20f13a34b603f0c1d1776319/min10_c85d5f2h5_outfiles/min10_c85d5f2h5.phy -o plant.phy
+          test "$(stat -c %s plant.phy)" = 7158250
+      - name: Compare identical mixed records, boundary lengths and short regions
+        run: |
+          set -euo pipefail
+          PYTHONHASHSEED=71 python -u - <<'PY'
+          from pathlib import Path
+          from types import SimpleNamespace
+          from collections import Counter
+          import random,sys,time,itertools,statistics
+          import original,remove_known,remove_common
+          from pyfaidx import cli, Sequence
+          print('ENV',sys.version.split()[0],next(x for x in Path('/proc/cpuinfo').read_text().splitlines()if 'model name'in x))
+          methods=[original.transform_sequence,cli.transform_sequence,remove_known.transform_sequence,remove_common.transform_sequence]
+          assert len(set(f.__code__.co_filename for f in methods))==4
+          args=SimpleNamespace(transform='nucleotide',no_output=False,complement=False,reverse=False)
+          def run(tag,seqs):
+              db={str(i):Sequence(str(i),seq,start=1,end=len(seq)) for i,seq in enumerate(seqs)}
+              names=list(db)
+              reference=[]
+              for name,seq in zip(names,seqs):
+                  c=Counter(seq.upper())
+                  counts=[str(c.pop(b,0)) for b in 'ATCGN']
+                  extras='|'.join(f'{x}:{c[x]}'for x in sorted(c)) or '0'
+                  reference.append('\t'.join([name,'1',str(len(seq)),*counts,extras])+'\n')
+              combinations=list(itertools.permutations(range(4)))
+              rng.shuffle(combinations)
+              rows=[]
+              for iteration,order in enumerate([(0,1,2,3),(3,2,1,0)]+combinations):
+                  durations=[None]*4
+                  for j in order:
+                      f=methods[j]
+                      start=time.perf_counter_ns()
+                      outputs=[f(args,db,name) for name in names]
+                      durations[j]=(time.perf_counter_ns()-start)/1e6
+                      assert outputs==reference,(tag,j)
+                      del outputs
+                  if iteration>=2:rows.append(durations)
+              median=statistics.median
+              print('TIMES',tag,rows)
+              print('RESULT',tag,len(seqs),sum(map(len,seqs)),[round(median(v),3)for v in zip(*rows)],[round(median(100*(1-r[j]/r[i]) for r in rows),2)for i,j in [(0,1),(1,2),(1,3),(0,2),(0,3)]],[sum(r[j]<r[1] for r in rows)for j in [2,3]])
+          rng=random.Random(712)
+          dims,*rows=[s.split() for s in Path('plant.phy').read_text('ascii').splitlines()if s.strip()]
+          assert list(map(int,dims))==[48,149114] and len(rows)==48
+          plant=[s for _,s in rows]
+          run('plant',plant)
+          windows=[s[i:i+150]for s in plant for i in range(0,len(s)-149,150)]
+          gaps=[s for s in windows if set(s.upper())-set('ACGTN')]
+          print('WINDOWS',len(windows),len(gaps))
+          run('realMixed150',gaps[:1000])
+          run('realAll150',windows[:1000])
+          for n in [150,8192,8193]:
+              run('last'+str(n),['T'*(n-1)+'Y']*(1000 if n==150 else 128))
+          for prefix,pattern in [('pure','ATCGN'),('gaps','-'),('ambiguity','ACGTNRYSWKMBDHV'),('protein','MKVIFETAYQHDCGWRLPSN'),('unicode','éßΩA.N')]:
+              run(prefix,[(pattern*(8192//len(pattern)+1))[:8192]]*64)
+          many=('A'*8191+'Y')*128
+          run('oneLong',[many])
+          print('PASS 12 workloads, 24 balanced orders and 2 warmups each')
+          PY
