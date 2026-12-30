@@ -6,7 +6,6 @@ import os
 import sys
 import re
 from pyfaidx import Fasta, wrap_sequence, FetchError, ucsc_split, bed_split, get_valid_filename
-from collections import defaultdict
 from operator import itemgetter
 from heapq import nlargest
 from itertools import repeat
@@ -216,21 +215,34 @@ def transform_sequence(args, fasta, name, start=None, end=None, reverse_compleme
         s = s.reverse
     if args.transform == 'nucleotide':
         ss = str(s).upper()
-        nucs = defaultdict(int)
-        nucs.update([(c, ss.count(c)) for c in sorted(set(ss))])
-        A = nucs.pop('A', 0)
-        T = nucs.pop('T', 0)
-        C = nucs.pop('C', 0)
-        G = nucs.pop('G', 0)
-        N = nucs.pop('N', 0)
-        # If there are other nucleotides, we will report them as well
-        # Set others to 0 if no other nucleotides are present
-        if not nucs:
+        A = ss.count('A')
+        T = ss.count('T')
+        C = ss.count('C')
+        G = ss.count('G')
+        N = ss.count('N')
+        remaining = len(ss) - (A + T + C + G + N)
+        block_size = 8192
+        if not remaining:
             others = 0
+        elif len(ss) <= block_size:
+            others = '|'.join(f'{c}:{ss.count(c)}'
+                              for c in sorted(set(ss).difference('ATCGN')))
         else:
-            others = '|'.join([':'.join((k, str(v))) for k, v in nucs.items()])
+            # Discover extra symbols in small blocks. Each count covers the
+            # whole sequence, so skip that symbol in subsequent blocks.
+            skip = dict.fromkeys(map(ord, 'ATCGN'))
+            counts = {}
+            for offset in range(0, len(ss), block_size):
+                block = ss[offset:offset + block_size]
+                for c in set(block.translate(skip)):
+                    counts[c] = ss.count(c)
+                    remaining -= counts[c]
+                    skip[ord(c)] = None
+                if not remaining:
+                    break
+            others = '|'.join(f'{c}:{counts[c]}' for c in sorted(counts))
         # Return the nucleotide counts in a tab-separated format
-        return '{sname}\t{sstart}\t{send}\t{A}\t{T}\t{C}\t{G}\t{N}\t{others}\n'.format(sname=s.name, sstart=s.start, send=s.end, **locals())
+        return f'{s.name}\t{s.start}\t{s.end}\t{A}\t{T}\t{C}\t{G}\t{N}\t{others}\n'
     elif args.transform == 'transposed':
         return '{name}\t{start}\t{end}\t{seq}\n'.format(name=s.name, start=s.start, end=s.end, seq=str(s))
 
