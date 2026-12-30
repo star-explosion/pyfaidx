@@ -1,0 +1,857 @@
+name: Check sorted nucleotide counts, full tests and installed CLI on current master
+on:
+  push:
+    branches: ['verify/sorted-nucleotide-fd38eab']
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'star-explosion/pyfaidx'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.15', '3.14']
+        os: [ubuntu-latest, windows-latest]
+        include:
+          - {os: ubuntu-latest, python-version: '3.13'}
+          - {os: ubuntu-latest, python-version: '3.12'}
+          - {os: ubuntu-latest, python-version: '3.11'}
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          ref: c6181314a880e2a036315d90b78069f9bccc9e5d
+      - name: Verify candidate and upstream
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = c6181314a880e2a036315d90b78069f9bccc9e5d
+          test "$(git rev-parse HEAD^)" = fd38eab90fa98ab22f14745e23101d953c2928ff
+          git log -2 --format=%H
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          
+      - name: setup python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+        
+      - name: upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: pip install development dependencies
+        run: |
+          python -m pip install cython
+          python -m pip install -r dev-requirements.txt
+          
+      - name: install pysam under Linux
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        run: python -m pip install pysam
+          
+      - name: install pyfaidx from current branch
+        run: python -m pip install .
+        
+      - name: download test data
+        run: python tests/data/download_gene_fasta.py
+        
+      - name: run pyfaidx tests
+        run: |
+          python -c "import platform, sys, pyfaidx, pathlib; print('ENV',sys.version,platform.machine(),pyfaidx.__file__); assert pathlib.Path(pyfaidx.__file__).resolve()==pathlib.Path('pyfaidx/__init__.py').resolve()"
+          pytest --cov=pyfaidx --cov-report=xml tests
+  nucleotide:
+    if: github.repository == 'star-explosion/pyfaidx'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.15','pypy3.11']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c6181314a880e2a036315d90b78069f9bccc9e5d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Verify changes and install
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = c6181314a880e2a036315d90b78069f9bccc9e5d
+          test "$(git rev-parse HEAD^)" = fd38eab90fa98ab22f14745e23101d953c2928ff
+          git log -2 --format=%H
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'pyfaidx/cli.py\ntests/test_faidx.py')"
+          git show HEAD^:pyfaidx/cli.py > original.py
+          python - <<'PY'
+          from pathlib import Path
+          oldret="        return '{sname}\\t{sstart}\\t{send}\\t{A}\\t{T}\\t{C}\\t{G}\\t{N}\\t{others}\\n'.format(sname=s.name, sstart=s.start, send=s.end, **locals())"
+          newret="        return f'{s.name}\\t{s.start}\\t{s.end}\\t{A}\\t{T}\\t{C}\\t{G}\\t{N}\\t{others}\\n'"
+          old=Path('original.py').read_text()
+          new=Path('pyfaidx/cli.py').read_text()
+          assert old.count(oldret)==1 and new.count(newret)==1
+          Path('previous.py').write_text(old.replace(oldret,newret))
+          Path('counted.py').write_text(new.replace(newret,oldret))
+          PY
+          python -m pip install .
+      - name: Compare exact output order with the original and check counts independently
+        run: |
+          set -eu
+          for seed in 0 17 331; do
+            PYTHONHASHSEED="$seed" python -u - <<'PY'
+          import os, collections, itertools, random
+          from types import SimpleNamespace
+          from pathlib import Path
+          import original
+          from pyfaidx import cli, Sequence
+          assert Path(cli.__file__).resolve()==Path('pyfaidx/cli.py').resolve()
+          import previous,counted
+          r=random.Random(83)
+          seqs=['','t','X','AaT','-','n','yY-?','Straße','GTéπN','...','\u0131Aŕ']
+          for n in range(5):
+              seqs.extend(map(''.join,itertools.product('aTgCNr-',repeat=n)))
+          for alphabet in ('AaTtGgCcNn','acgtNRYSWKMBDHVX?u.-','aT', 'N-'):
+              seqs.extend(''.join(r.choices(alphabet,k=r.randrange(1,1200)))for _ in range(320))
+          for n in [8191,8192,8193,16383,16384,16385,32768,65536]:
+              for prefix in ('n', 'at', 'RyN','-N', 'äΣaZ','YX.','A-NCTG','ıß'):
+                  for suffix in ('-.rRyYr?-', 'qZ.','éΣAΩë', 'T', 't'*16384+'BND.-M'):
+                      seqs.append((prefix*((n//len(prefix))+1))[:n]+suffix)
+          for length in [255,256,257,8191,8192,8193,16384,24576,32768]:
+              for chars in ['ATCGN', 'B', 'NRY.-Y', 'ACRGNXY-']:
+                  lead=(chars*(length//len(chars)+1))[:length]
+                  seqs.extend([lead+tail for tail in ['A' * 32768+'RCZ', 'Y-zy', 'N'*8192 + 'N'*8192 + 'ß.K']])
+          count=0
+          for i,seq in enumerate(seqs):
+              db={'test':Sequence('test',seq,start=1,end=len(seq))}
+              args=SimpleNamespace(transform='nucleotide',no_output=False,complement=False,reverse=False)
+              for rev in (False,True):
+                  args.reverse=rev
+                  a=original.transform_sequence(args,db,'test')
+                  b=cli.transform_sequence(args,db,'test')
+                  assert a==b==previous.transform_sequence(args,db,'test')==counted.transform_sequence(args,db,'test'),(seq[:50],a,b)
+                  fields=b.rstrip('\n').split('\t')
+                  freq=collections.Counter(seq.upper())
+                  assert list(map(int,fields[3:8]))==[freq.pop(c,0)for c in 'ATCGN']
+                  expected='|'.join(f'{c}:{freq[c]}'for c in sorted(freq)) or '0'
+                  assert fields[8]==expected
+                  count+=1
+          print('MATCH',os.getenv('PYTHONHASHSEED'),count,'rows with exact order and independent counts')
+          PY
+          done
+      - name: Require sorted output across block boundaries regardless of hash seed
+        run: |
+          set -euo pipefail
+          for seed in 0 17 331; do
+            PYTHONHASHSEED="$seed" python -u - <<'PY'
+          import os,collections,random
+          from types import SimpleNamespace
+          from pyfaidx import Sequence,cli
+          import original
+          r=random.Random(41)
+          n=0
+          args=SimpleNamespace(transform='nucleotide',no_output=False,complement=False,reverse=False)
+          for length in [1,8191,8192,8193,16384,32768]:
+              for fill in ['-','A','y','aCy','N-R','é', 'xY.','GT-','ACGTN','X.1a']:
+                  for tail in ['BB','b.X-','N'*24576+'R.b','AY.R'+'T'*16384+'B','.-1']:
+                      text=(fill*(length//len(fill)+1))[:length]+tail
+                      entry={'test':Sequence('test',text,start=1,end=len(text))}
+                      result=cli.transform_sequence(args,entry,'test')
+                      assert result==original.transform_sequence(args,entry,'test')
+                      c=collections.Counter(text.upper())
+                      expected='|'.join(f'{x}:{c[x]}'for x in sorted(c)if x not in 'ATCGN') or '0'
+                      assert result.rstrip('\n').split('\t')[-1]==expected
+                      n+=1
+          assert n==300
+          print('ORDER',os.getenv('PYTHONHASHSEED'),n,'late symbols matched in sorted order')
+          PY
+          done
+      - name: Check region boundaries, reverse complements and FetchError messages
+        run: |
+          python -u - <<'PY'
+          import contextlib, io
+          from pathlib import Path
+          from collections import Counter
+          from pyfaidx import cli, FetchError
+          import original
+          path=Path('region-counts.fa')
+          seq='ACGTAACGNT'
+          path.write_text('>chr1\n'+seq+'\n>HLA-A*01:02\nTTTTGGGG\n')
+          def run(fn,args):
+              out=io.StringIO()
+              error=None
+              with contextlib.redirect_stdout(out):
+                  try:
+                      fn(['-i','nucleotide',*args])
+                  except FetchError as e:
+                      error=str(e)
+              return out.getvalue(),error
+          def pair(options,region):
+              args=options+[str(path),region]
+              a,b=(run(fn,args) for fn in [original.main,cli.main])
+              assert a==b,(args,a,b)
+              return a
+          good=bad=0
+          for opts in [[],['--auto-strand']]:
+              for i in range(1,len(seq)+1):
+                  for query,start,end in [(str(i),i,10),(str(i)+'-',i,10),('-'+str(i),1,i)]+[(str(i)+'-'+str(j),i,j) for j in range(1 if opts else i,11)]:
+                      text,error=pair(opts,'chr1:'+query)
+                      assert error is None,(query,error)
+                      fields=text.splitlines()[1].split('\t')
+                      piece=seq[min(start,end)-1:max(start,end)]
+                      if start>end:
+                          piece=piece.translate(str.maketrans('ACTG','TGAC'))[::-1]
+                      cnt=Counter(piece)
+                      assert fields==['chr1',str(start),str(end),*[str(cnt[x])for x in 'ATCGN'],'0'],(query,fields,piece)
+                      good+=1
+              for query in ['11','11-','99','-99']:
+                  _,error=pair(opts,'chr1:'+query)
+                  assert error and 'outside of chr1' in error
+                  bad+=1
+          for opts in [[],['--lazy'],['--auto-strand']]:
+              for q in ['chr1:text','chr1:1-abc','chr1:abc-4','chr1:1-2-3','chr1:','chr1:-7-','chr1:exon','HLA-A*01:02:text']:
+                  _,error=pair(opts,q)
+                  assert error=="Invalid region '%s'.\n"%q,(q,error)
+                  bad+=1
+          print('MATCH valid counts and endpoints',good,'invalid and out-of-bounds errors',bad)
+          PY
+      - name: Get public chromosome and alignment data
+        run: |
+          set -eu
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/ddarriba/modeltest/1066356b984100897b8bd38ac771c5c950984c01/example-data/dna/gusanos16S.mafft.fas -o alignment.fa
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/dereneaton/pedicularis-WB-GBS/bb068f11554598dc20f13a34b603f0c1d1776319/min10_c85d5f2h5_outfiles/min10_c85d5f2h5.phy -o plant.phy
+          test "$(stat -c %s plant.phy)" = 7158250
+      - name: Time cli.main on already indexed inputs
+        run: |
+          PYTHONHASHSEED=71 python -u - <<'PY'
+          import io, contextlib, sys, statistics, time, platform, random, gc
+          from pathlib import Path
+          from collections import Counter
+          import original
+          from pyfaidx import cli, Fasta
+          from pathlib import Path
+          import previous,counted
+          impl=[original.main,cli.main,previous.main,counted.main]
+          print('SOURCES',[(fn.__module__,fn.__code__.co_filename) for fn in impl])
+          assert len(set(fn.__code__.co_filename for fn in impl))==4
+          print('ENV',platform.python_implementation(),sys.version.splitlines()[0])
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines()if 'model name' in l))
+          def timed(fn,argv):
+              buf=io.StringIO()
+              with contextlib.redirect_stdout(buf):
+                  t=time.perf_counter_ns()
+                  fn(argv)
+                  dt=(time.perf_counter_ns()-t)/1e6
+              return dt,buf.getvalue()
+          fixture='tests/data/chr17.hg19.part.fa'
+          rng=random.Random(123)
+          for name,text in [('polyN','N'*1000000),('mixed',''.join(rng.choices('ACGTN-ry',k=1000000))),('one-other','T'*999999+'Y')]:
+              Path(name+'.fa').write_text('>synthetic\n'+text+'\n')
+          for name,text in [('only-other','R'*1000000),('late','ATCG'*249999+'YRWN'),('dense','ACGTNR.-?X'*100000)]:
+              Path(name+'.fa').write_text('>synthetic\n'+text+'\n')
+          for name,text in [('shortMixed','RynNacGT-.'*16),('protein','MKVIFETAYQHDCGWRLPSN'*50000),('run','N'*900000+'ATCG'*25000)]:
+              Path(name+'.fa').write_text('>synthetic\n'+text+'\n')
+          del text
+          dims,*rows=[l.split() for l in Path('plant.phy').read_text('ascii').splitlines() if l.strip()]
+          assert list(map(int,dims))==[48,149114] and len(rows)==48 and all(len(s)==149114 for k,s in rows)
+          with Path('plant.fa').open('w')as plant:
+              for i,(_,s) in enumerate(rows):
+                  plant.write(f'>plant{i}\n')
+                  for j in range(0,len(s),71):
+                      plant.write(s[j:j+71]+'\n')
+          del rows
+          print('ORDER original, proposed, format only, count only')
+          def measure(mode,file,regions,rounds,expected=None):
+              with Fasta(file) as db:
+                  assert all(k.split(':')[0] in db for k in regions)
+                  rows=len(regions) if regions else len(db.keys())
+              argv=['-i','nucleotide',file]+regions
+              order=[(0,1,3,2),(1,2,0,3),(2,3,1,0),(3,0,2,1)]
+              samples=[[]for _ in impl]
+              for rep in range(-2,rounds):
+                  results={}
+                  for i in order[rep%4]:
+                      gc.collect()
+                      ms,results[i]=timed(impl[i],argv)
+                      if rep>=0:samples[i].append(ms)
+                  assert len(set(results.values()))==1
+              lines=results[0].splitlines()[1:]
+              assert len(lines)==rows
+              mixes=Counter()
+              for i,l in enumerate(lines):
+                  c=l.split('\t')
+                  last=c[-1]
+                  mixes['clean' if last=='0'else 'gap'if last.startswith('-:')and '|'not in last else 'mixed']+=1
+                  if expected is not None:
+                      key,a,b,s=expected[i]
+                      assert c[:3]==[key,str(a),str(b)]
+                      counts=Counter(s.upper())
+                      assert list(map(int,c[3:8]))==[counts.pop(c,0)for c in 'ATCGN']
+                      assert sorted(last.split('|') if last!='0'else[])==sorted(f'{k}:{v}'for k,v in counts.items())
+              if mode in ('mixed150','plant','chromosome') and platform.python_implementation()=='CPython':
+                  import tracemalloc
+                  peaks=[]
+                  for fn in impl:
+                      gc.collect()
+                      tracemalloc.start()
+                      _,result=timed(fn,argv)
+                      peaks.append(tracemalloc.get_traced_memory()[1])
+                      tracemalloc.stop()
+                      assert result==results[0]
+                  print('PEAK',mode,peaks)
+              med=[round(statistics.median(x),3)for x in samples]
+              saved=[round(statistics.median(100*(1-v/u)for u,v in zip(samples[i],samples[j])),2)for i,j in [(0,1),(0,2),(0,3),(2,1),(3,1)]]
+              wins=[sum(v<u for u,v in zip(samples[i],samples[j]))for i,j in [(0,1),(0,2),(0,3),(2,1),(3,1)]]
+              print('MATCH_WINDOW',mode,rows,dict(mixes))
+              print('RESULT',mode,rounds,med,saved,wins)
+              print('RAW',mode,samples)
+          for width in (75,150,500):
+              plain=[]
+              mixed=[]
+              allrows=[]
+              with Fasta('plant.fa')as ref:
+                  # Round-robin all records. Each window is contiguous and non-overlapping.
+                  seqs={k:str(ref[k][:]) for k in ref.keys()}
+              for a in range(0,149115-width,width):
+                  for k,s in seqs.items():
+                      seq=s[a:a+width]
+                      if len(seq)!=width:continue
+                      rec=(k,a+1,a+width,seq)
+                      key=set(seq.upper())-set('ATCGN-')
+                      group=mixed if key else plain
+                      if len(group)<1000:group.append(rec)
+                      if len(allrows)<1000:allrows.append(rec)
+                  if len(plain)>=1000 and len(mixed)>=1000:break
+              for label,rows in [('mixed',mixed),('plain',plain),('unfiltered',allrows)]:
+                  if label!='mixed'and width!=150:continue
+                  if not rows:continue
+                  measure(label+str(width),'plant.fa',[f'{k}:{a}-{b}'for k,a,b,_ in rows],12,rows)
+              del seqs
+          with Path('mixed-short.fa').open('w')as out:
+              for i in range(1000):out.write(f'>synthetic{i}\n'+('RynNacGT-.'*16)+'\n')
+          measure('synthetic160','mixed-short.fa',[],12)
+          for mode,file in [('plant','plant.fa'),('alignment','alignment.fa'),('chromosome','hg38.chr22.fasta'),('late','late.fa'),('dense','dense.fa'),('protein','protein.fa')]:
+              measure(mode,file,[],8 if mode=='chromosome'else 12)
+          PY
+      - name: Repeat individual CLI calls in fresh processes
+        run: |
+          PYTHONHASHSEED=71 python -u - <<'PY'
+          import json,os,sys,time,subprocess,statistics
+          from pathlib import Path
+          from pyfaidx import Fasta
+          worker="""
+          import io,sys,json,contextlib,time
+          from pathlib import Path
+          if sys.argv[1]=='base':
+              import original as version
+              assert Path(version.__file__).resolve()==Path('original.py').resolve()
+          else:
+              from pyfaidx import cli as version
+              assert Path(version.__file__).resolve()==Path('pyfaidx/cli.py').resolve()
+          args=json.load(sys.stdin)
+          out=io.StringIO()
+          with contextlib.redirect_stdout(out):
+              t=time.perf_counter_ns()
+              version.main(args)
+              ms=(time.perf_counter_ns()-t)/1e6
+          print(json.dumps([ms,out.getvalue()]))
+          """
+          for tag,path in [('batch','plant.fa'),('windows','tests/data/chr17.hg19.part.fa'),('alignment','alignment.fa'),('plant','plant.fa'),('late','late.fa'),('mixed','mixed.fa'),('chromosome','hg38.chr22.fasta')]:
+              with Fasta(path) as ref:
+                  k=next(iter(ref.keys()))
+                  if tag in ('alignment','plant','chromosome'):
+                      from collections import Counter
+                      profiles=Counter(''.join(sorted(set(str(ref[n][:]).upper()).difference('ATCGN')))for n in ref.keys())
+                      print('PROFILE',tag,len(ref.keys()),profiles)
+              args=['-i','nucleotide',path]
+              if tag=='windows':
+                  args += [f'{k}:{i}-{i+149}' for i in range(1,35001,35)]
+              if tag=='batch':
+                  args += [f'plant{i%48}:{1+150*(i//48)}-{150*(i//48+1)}'for i in range(1000)]
+                  assert len(args)==1003
+              values=[[],[]]
+              expected=None
+              for r in range(7):
+                  for idx in (r%2,1-r%2):
+                      t,out=json.loads(subprocess.check_output([sys.executable,'-c',worker,['base','new'][idx]],input=json.dumps(args),text=True,timeout=60))
+                      if expected is None:expected=out
+                      assert len(out.splitlines())>1 and expected==out
+                      if r:values[idx].append(t)
+              print('FRESH',tag,len(expected.splitlines())-1,values)
+          PY
+      - name: Check raw counts and weighted GC on the merged baseline and proposed tree
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          data="$root/cross"
+          mkdir -p "$data"
+          cd "$data"
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/dereneaton/pedicularis-WB-GBS/bb068f11554598dc20f13a34b603f0c1d1776319/min10_c85d5f2h5_outfiles/min10_c85d5f2h5.phy -o plant.phy
+          python -u - <<'PY'
+          from pathlib import Path
+          import itertools
+          source=Path("plant.phy")
+          assert source.stat().st_size==7158250
+          dims,*rows=[l.split() for l in source.read_text("ascii").splitlines() if l.strip()]
+          n,length=map(int,dims)
+          assert n==len(rows)==48 and all(len(r)==2 and len(r[1])==length for r in rows)
+          assert len(set(k for k,s in rows))==n
+          synthetic=[]
+          for boundary,(x,y) in itertools.product((8192,16384),itertools.permutations("-r.NXs",2)):
+              synthetic.append("a"*(boundary-1)+x+y+"Ntgc")
+          synthetic.extend(["-"*8193,"X.-"*4096,"T"*8193,"n"*8192,"agctmrwsykvhdbn.-x"*1024])
+          print('DATA',n,length,'synthetic',len(synthetic))
+          for name,items in [('plant',rows),('edge',list(enumerate(synthetic)))]:
+              with Path(name+".fa").open("w",encoding="ascii")as f:
+                  for i,(_,s)in enumerate(items):
+                      f.write(f">{name}{i}\n")
+                      for j in range(0,len(s),71):
+                          f.write(s[j:j+71]+"\n")
+          PY
+          cat > check.py <<'PY'
+          import sys,contextlib,io,platform,math
+          from pathlib import Path
+          from collections import Counter
+          from fractions import Fraction
+          import pyfaidx
+          from pyfaidx import Fasta,cli
+          data=Path(sys.argv[1])
+          tag=sys.argv[2]
+          for mod in (pyfaidx,cli):
+              assert Path(mod.__file__).resolve().parent==Path('pyfaidx').resolve()
+          print("IMPORT",tag,platform.python_version(),pyfaidx.__file__,cli.__file__)
+          symbols=dict(A='A',T='T',C='C',G='G',M='AC',R='AG',W='AT',S='CG',Y='CT',K='GT',V='ACG',H='ACT',D='AGT',B='CGT',N='ACGT')
+          weights={k:Fraction(sum(b in 'GC' for b in expansion),len(expansion)) for k,expansion in symbols.items()}
+          with (data/(tag+'.txt')).open('w',encoding='ascii')as dump:
+              for name in ('plant','edge'):
+                  path=data/(name+'.fa')
+                  parts=path.read_text('ascii').split('>')[1:]
+                  ref={p.splitlines()[0]:''.join(p.splitlines()[1:])for p in parts}
+                  assert len(ref)==(48 if name=='plant' else 65)
+                  with Fasta(str(path))as db:
+                      assert list(db.keys())==list(ref)
+                      for mode in ('whole','windows'):
+                          argv=['--transform','nucleotide',str(path)]
+                          expected=[]
+                          rejected=0
+                          for k,s in ref.items():
+                              if mode=='whole':
+                                  expected.append((k,0,len(s)))
+                              else:
+                                  for suffix,start,end in ((':2-',1,len(s)),(':-8192',0,8192),(':8188-8193',8187,8193),(':7-8199',6,8199)):
+                                      if end>len(s):
+                                          partial=io.StringIO()
+                                          try:
+                                              with contextlib.redirect_stdout(partial):
+                                                  cli.main(['--transform','nucleotide',str(path),k+suffix])
+                                          except pyfaidx.FetchError as exc:
+                                              assert f"end coordinate {end} outside of {k}." in str(exc)
+                                              dump.write(partial.getvalue()+str(exc))
+                                              rejected+=1
+                                          else:
+                                              raise AssertionError((k,suffix))
+                                          end=len(s)
+                                          suffix=f":{start+1}-{end}"
+                                      argv.append(k+suffix)
+                                      expected.append((k,start,end))
+                          assert rejected==(34 if name=='edge' and mode=='windows' else 0),rejected
+                          buf=io.StringIO()
+                          with contextlib.redirect_stdout(buf):
+                              cli.main(argv)
+                          dump.write(buf.getvalue())
+                          table=buf.getvalue().splitlines()[1:]
+                          assert len(table)==len(expected)
+                          no_valid=mixed=0
+                          for line,(k,start,end) in zip(table,expected):
+                              cols=line.split('\t')
+                              assert len(cols)==9 and cols[:3]==[k,str(start+1),str(end)],(cols,k,start,end)
+                              view=db[k][start:end]
+                              raw=ref[k][start:end]
+                              assert view.seq==raw
+                              counts=dict(zip('ATCGN',map(int,cols[3:8])))
+                              if cols[8]!='0':
+                                  for token in cols[8].split('|'):
+                                      ch,number=token.rsplit(':',1)
+                                      assert ch not in counts and int(number)>0
+                                      counts[ch]=int(number)
+                              freq=Counter(raw.upper())
+                              assert {c:v for c,v in counts.items()if v}==dict(freq),(k,counts,freq)
+                              valid=sum(freq[c]for c in symbols)
+                              mixed+=int(len(raw)>valid or any(c not in 'ATCGN' for c in freq))
+                              if not valid:
+                                  try:
+                                      view.gc_iupac
+                                  except ZeroDivisionError:
+                                      no_valid+=1
+                                      dump.write('ZeroDivisionError\n')
+                                  else:
+                                      raise AssertionError(k)
+                              else:
+                                  exact=sum(counts.get(c,0)*w for c,w in weights.items())/valid
+                                  actual=view.gc_iupac
+                                  assert math.isclose(float(exact),actual,rel_tol=2e-15,abs_tol=0),(k,exact,actual)
+                                  dump.write(actual.hex()+'\n')
+                          print('MATCH COUNTS',tag,name,mode,len(table),'mixed',mixed,'empty GC',no_valid,'strict errors',rejected)
+          PY
+          for spec in base:fd38eab90fa98ab22f14745e23101d953c2928ff both:HEAD; do
+            tag=$(echo "$spec" | cut -d: -f1)
+            rev=$(echo "$spec" | cut -d: -f2)
+            git -C "$root" worktree add --detach "$data/$tag" "$rev"
+            (cd "$data/$tag" && PYTHONHASHSEED=71 python -u - "$data" "$tag" < "$data/check.py")
+            if [ "$tag" != base ]; then cmp base.txt "$tag.txt"; fi
+          done
+          echo "MATCH byte-identical command output and float.hex or exceptions on the merged baseline and proposed tree"
+          cd "$root"
+          git diff --exit-code -- tests/*.py pyfaidx
+
+  cli:
+    if: github.repository == 'star-explosion/pyfaidx'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c6181314a880e2a036315d90b78069f9bccc9e5d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install both versions in separate environments
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c6181314a880e2a036315d90b78069f9bccc9e5d
+          test "$(git rev-parse HEAD^)" = fd38eab90fa98ab22f14745e23101d953c2928ff
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'pyfaidx/cli.py\ntests/test_faidx.py')"
+          mkdir bench
+          cd bench
+          # Both archives lack .git. Supply identical distribution metadata.
+          export SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0
+          for label in A B; do
+            ref=HEAD
+            if [ "$label" = A ]; then ref=HEAD^; fi
+            mkdir "src$label"
+            git -C .. archive "$ref" | tar -xf - -C "src$label"
+            python -m venv --without-pip "env$label"
+            python -m pip --python "env$label/bin/python" install --no-cache-dir "./src$label"
+            "env$label/bin/python" - "$label" <<'PY'
+          from pathlib import Path
+          import sys, packaging, pyfaidx
+          from pyfaidx import cli
+          label = sys.argv[1]
+          root = Path('env' + label).resolve()
+          for module in (pyfaidx, cli):
+              f = Path(module.__file__).resolve()
+              assert f.is_relative_to(root)
+              assert f.read_bytes() == (Path('src'+label) / 'pyfaidx' / f.name).read_bytes()
+          entry = (root / 'bin/faidx').read_text()
+          assert 'pyfaidx.cli' in entry and 'main' in entry
+          print('INSTALLED', label, sys.version, pyfaidx.__version__, packaging.__version__, cli.__file__)
+          PY
+            "env$label/bin/faidx" --version
+          done
+          cmp srcA/pyfaidx/__init__.py srcB/pyfaidx/__init__.py
+          git -C .. show HEAD^:pyfaidx/cli.py | cmp - srcA/pyfaidx/cli.py
+          cmp ../pyfaidx/cli.py srcB/pyfaidx/cli.py
+      - name: Get public input data
+        working-directory: bench
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/dereneaton/pedicularis-WB-GBS/bb068f11554598dc20f13a34b603f0c1d1776319/min10_c85d5f2h5_outfiles/min10_c85d5f2h5.phy -o plant.phy
+          test "$(stat -c %s plant.phy)" = 7158250
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o chr22.fa
+          test "$(stat -c %s chr22.fa)" = 51326778
+      - name: Compare fresh commands and verify TSV and index bytes
+        working-directory: bench
+        env:
+          PYTHONHASHSEED: '71'
+        run: |
+          python -u - <<'PY'
+          import json, random, subprocess, time
+          from collections import Counter
+          from pathlib import Path
+          from statistics import median
+          print(next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          dims, *rows = [s.split() for s in Path('plant.phy').read_text('ascii').splitlines() if s.strip()]
+          assert list(map(int, dims)) == [48, 149114] and len(rows) == 48
+          with Path('plant.fa').open('w') as f:
+              for i, (_, bases) in enumerate(rows):
+                  assert len(bases) == 149114
+                  f.write(f'>plant{i}\n')
+                  for j in range(0, len(bases), 71):
+                      f.write(bases[j:j+71]+'\n')
+          regions = [f'plant{i%48}:{1+150*(i//48)}-{150*(1+i//48)}' for i in range(1000)]
+          rng = random.Random(31)
+          output = Path('counts.tsv')
+          reference = {}
+          indices = {}
+          for tag, file, parts, n, rounds in [
+              ('one', 'plant.fa', regions[:1], 1, 24),
+              ('windows', 'plant.fa', regions, 1000, 24),
+              ('plant', 'plant.fa', [], 48, 16),
+              ('chr22', 'chr22.fa', [], 1, 12),
+          ]:
+              index = Path(file+'.fai')
+              flags = ['-i', 'nucleotide', '-o', str(output), file] + parts
+              # For the two full exports also measure creation of a fresh index.
+              for rebuild in ([False, True] if not parts else [False]):
+                  print('CASE', tag, 'build-index', rebuild, flags[:7])
+                  order = ['AB', 'BA'] * (rounds // 2)
+                  rng.shuffle(order)
+                  values = []
+                  for i, pair in enumerate(['AB', 'BA'] + order):
+                      times = {}
+                      for label in pair:
+                          if rebuild:
+                              index.unlink(missing_ok=True)
+                          stat = index.stat().st_mtime_ns if index.exists() else None
+                          output.unlink(missing_ok=True)
+                          cmd = ['env'+label+'/bin/faidx', *flags]
+                          start = time.perf_counter_ns()
+                          p = subprocess.run(cmd, capture_output=True, check=True, timeout=30)
+                          times[label] = (time.perf_counter_ns() - start) / 1e6
+                          assert not p.stdout and not p.stderr, (p.stdout[:120], p.stderr[:120])
+                          if stat is not None:
+                              assert stat == index.stat().st_mtime_ns
+                          data = output.read_bytes()
+                          fai = index.read_bytes()
+                          assert fai and indices.setdefault(file, fai) == fai
+                          assert data == reference.setdefault(tag, data)
+                          if i == 0 and label == 'A':
+                              header, *lines = data.decode('ascii').splitlines()
+                              assert header.split() == 'name start end A T C G N others'.split()
+                              assert len(lines) == n
+                              for line in lines:
+                                  fields = line.split('\t')
+                                  a, b = map(int, fields[1:3])
+                                  counts = dict(zip('ATCGN', map(int, fields[3:8])))
+                                  if fields[8] != '0':
+                                      counts.update({k:int(v) for k,v in (item.split(':') for item in fields[8].split('|'))})
+                                  assert sum(counts.values()) == b-a+1
+                                  if file == 'plant.fa':
+                                      seq = rows[int(fields[0][5:])][1][a-1:b].upper()
+                                      assert Counter(counts) == Counter(seq)
+                      if i >= 2:
+                          values.append([times['A'], times['B']])
+                  print('RAW', json.dumps([tag, rebuild, order, values]))
+                  a, b = zip(*values)
+                  print('RESULT',tag,rebuild,rounds,median(a),median(b),median(x-y for x,y in values),median(100*(1-y/x) for x,y in values),sum(y<x for x,y in values))
+          print('MATCH', {tag:len(data) for tag,data in reference.items()}, {k:len(v) for k,v in indices.items()})
+          PY
+
+
+  options:
+    if: github.repository == 'star-explosion/pyfaidx'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.15','pypy3.11']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c6181314a880e2a036315d90b78069f9bccc9e5d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Verify changes and install
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = c6181314a880e2a036315d90b78069f9bccc9e5d
+          test "$(git rev-parse HEAD^)" = fd38eab90fa98ab22f14745e23101d953c2928ff
+          git log -2 --format=%H
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'pyfaidx/cli.py\ntests/test_faidx.py')"
+          git show HEAD^:pyfaidx/cli.py > original.py
+          python - <<'PY'
+          from pathlib import Path
+          text = Path('pyfaidx/cli.py').read_text()
+          start = text.index("        A = ss.count('A')", text.index("if args.transform == 'nucleotide':"))
+          stop = text.index('        # Return the nucleotide counts', start)
+          for file, scan in (('direct.py', "        A = ss.count('A')\n        T = ss.count('T')\n        C = ss.count('C')\n        G = ss.count('G')\n        N = ss.count('N')\n        remaining = len(ss) - (A + T + C + G + N)\n        if not remaining:\n            others = 0\n        else:\n            others = '|'.join(f'{c}:{ss.count(c)}' for c in sorted(set(ss)) if c not in 'ATCGN')\n"), ('uniform.py', "        A = ss.count('A')\n        T = ss.count('T')\n        C = ss.count('C')\n        G = ss.count('G')\n        N = ss.count('N')\n        remaining = len(ss) - (A + T + C + G + N)\n        if not remaining:\n            others = 0\n        elif '-' in ss and ss.count('-') == remaining:\n            others = f'-:{remaining}'\n        else:\n            # Discover extra symbols in small blocks. Each count covers the\n            # whole sequence, so skip that symbol in subsequent blocks.\n            skip = dict.fromkeys(map(ord, 'ATCGN'))\n            counts = {}\n            block_size = 8192\n            for offset in range(0, len(ss), block_size):\n                block = ss[offset:offset + block_size]\n                for c in set(block.translate(skip)):\n                    counts[c] = ss.count(c)\n                    remaining -= counts[c]\n                    skip[ord(c)] = None\n                if not remaining:\n                    break\n            others = '|'.join(f'{c}:{counts[c]}' for c in sorted(counts))\n")):
+              print('SCAN',file,scan)
+              Path(file).write_text(text[:start] + scan + text[stop:])
+          PY
+          python -m pip install .
+      - name: Compare exact output order with the original and check counts independently
+        run: |
+          set -eu
+          for seed in 0 17 331; do
+            PYTHONHASHSEED="$seed" python -u - <<'PY'
+          import os, collections, itertools, random
+          from types import SimpleNamespace
+          from pathlib import Path
+          import original
+          from pyfaidx import cli, Sequence
+          assert Path(cli.__file__).resolve()==Path('pyfaidx/cli.py').resolve()
+          import direct, uniform
+          r=random.Random(83)
+          seqs=['aRyX'*2048+'T','aRyX'*4096+'T','','t','X','AaT','-','n','yY-?','Straße','GTéπN','...','\u0131Aŕ']
+          for n in range(5):
+              seqs.extend(map(''.join,itertools.product('aTgCNr-',repeat=n)))
+          for alphabet in ('AaTtGgCcNn','acgtNRYSWKMBDHVX?u.-','aT', 'N-'):
+              seqs.extend(''.join(r.choices(alphabet,k=r.randrange(1,1200)))for _ in range(320))
+          for n in [8191,8192,8193,16383,16384,16385,32768,65536]:
+              for prefix in ('n', 'at', 'RyN','-N', 'äΣaZ','YX.','A-NCTG','ıß'):
+                  for suffix in ('-.rRyYr?-', 'qZ.','éΣAΩë', 'T', 't'*16384+'BND.-M'):
+                      seqs.append((prefix*((n//len(prefix))+1))[:n]+suffix)
+          for length in [255,256,257,8191,8192,8193,16384,24576,32768]:
+              for chars in ['ATCGN', 'B', 'NRY.-Y', 'ACRGNXY-']:
+                  lead=(chars*(length//len(chars)+1))[:length]
+                  seqs.extend([lead+tail for tail in ['A' * 32768+'RCZ', 'Y-zy', 'N'*8192 + 'N'*8192 + 'ß.K']])
+          count=0
+          for i,seq in enumerate(seqs):
+              db={'test':Sequence('test',seq,start=1,end=len(seq))}
+              args=SimpleNamespace(transform='nucleotide',no_output=False,complement=False,reverse=False)
+              for rev in (False,True):
+                  args.reverse=rev
+                  a=original.transform_sequence(args,db,'test')
+                  b=cli.transform_sequence(args,db,'test')
+                  assert a==b==direct.transform_sequence(args,db,'test')==uniform.transform_sequence(args,db,'test'),(seq[:50],a,b)
+                  fields=b.rstrip('\n').split('\t')
+                  freq=collections.Counter(seq.upper())
+                  assert list(map(int,fields[3:8]))==[freq.pop(c,0)for c in 'ATCGN']
+                  expected='|'.join(f'{c}:{freq[c]}'for c in sorted(freq)) or '0'
+                  assert fields[8]==expected
+                  count+=1
+          print('MATCH',os.getenv('PYTHONHASHSEED'),count,'rows with exact order and independent counts')
+          PY
+          done
+      - name: Get public chromosome and alignment data
+        run: |
+          set -eu
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o hg38.chr22.fasta
+          test "$(stat -c %s hg38.chr22.fasta)" = 51326778
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/ddarriba/modeltest/1066356b984100897b8bd38ac771c5c950984c01/example-data/dna/gusanos16S.mafft.fas -o alignment.fa
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/dereneaton/pedicularis-WB-GBS/bb068f11554598dc20f13a34b603f0c1d1776319/min10_c85d5f2h5_outfiles/min10_c85d5f2h5.phy -o plant.phy
+          test "$(stat -c %s plant.phy)" = 7158250
+      - name: Time cli.main on already indexed inputs
+        run: |
+          PYTHONHASHSEED=71 python -u - <<'PY'
+          import io, contextlib, sys, statistics, time, platform, random, gc
+          from pathlib import Path
+          from collections import Counter
+          import original
+          from pyfaidx import cli, Fasta
+          from pathlib import Path
+          import direct, uniform
+          impl=[original.main,cli.main,direct.main,uniform.main]
+          print('SOURCES',[(fn.__module__,fn.__code__.co_filename) for fn in impl])
+          assert len(set(fn.__code__.co_filename for fn in impl))==4
+          print('ENV',platform.python_implementation(),sys.version.splitlines()[0])
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines()if 'model name' in l))
+          def timed(fn,argv):
+              buf=io.StringIO()
+              with contextlib.redirect_stdout(buf):
+                  t=time.perf_counter_ns()
+                  fn(argv)
+                  dt=(time.perf_counter_ns()-t)/1e6
+              return dt,buf.getvalue()
+          fixture='tests/data/chr17.hg19.part.fa'
+          rng=random.Random(123)
+          for name,text in [('polyN','N'*1000000),('mixed',''.join(rng.choices('ACGTN-ry',k=1000000))),('one-other','T'*999999+'Y')]:
+              Path(name+'.fa').write_text('>synthetic\n'+text+'\n')
+          for name,text in [('only-other','R'*1000000),('late','ATCG'*249999+'YRWN'),('dense','ACGTNR.-?X'*100000)]:
+              Path(name+'.fa').write_text('>synthetic\n'+text+'\n')
+          for name,text in [('shortMixed','RynNacGT-.'*16),('protein','MKVIFETAYQHDCGWRLPSN'*50000),('run','N'*900000+'ATCG'*25000)]:
+              Path(name+'.fa').write_text('>synthetic\n'+text+'\n')
+          del text
+          dims,*rows=[l.split() for l in Path('plant.phy').read_text('ascii').splitlines() if l.strip()]
+          assert list(map(int,dims))==[48,149114] and len(rows)==48 and all(len(s)==149114 for k,s in rows)
+          with Path('plant.fa').open('w')as plant:
+              for i,(_,s) in enumerate(rows):
+                  plant.write(f'>plant{i}\n')
+                  for j in range(0,len(s),71):
+                      plant.write(s[j:j+71]+'\n')
+          del rows
+          print('ORDER original, proposed, direct, uniform')
+          def measure(mode,file,regions,rounds,expected=None):
+              with Fasta(file) as db:
+                  assert all(k.split(':')[0] in db for k in regions)
+                  rows=len(regions) if regions else len(db.keys())
+              argv=['-i','nucleotide',file]+regions
+              order=[(0,1,3,2),(1,2,0,3),(2,3,1,0),(3,0,2,1)]
+              samples=[[]for _ in impl]
+              for rep in range(-2,rounds):
+                  results={}
+                  for i in order[rep%4]:
+                      gc.collect()
+                      ms,results[i]=timed(impl[i],argv)
+                      if rep>=0:samples[i].append(ms)
+                  assert len(set(results.values()))==1
+              lines=results[0].splitlines()[1:]
+              assert len(lines)==rows
+              mixes=Counter()
+              for i,l in enumerate(lines):
+                  c=l.split('\t')
+                  last=c[-1]
+                  mixes['clean' if last=='0'else 'gap'if last.startswith('-:')and '|'not in last else 'mixed']+=1
+                  if expected is not None:
+                      key,a,b,s=expected[i]
+                      assert c[:3]==[key,str(a),str(b)]
+                      counts=Counter(s.upper())
+                      assert list(map(int,c[3:8]))==[counts.pop(c,0)for c in 'ATCGN']
+                      assert sorted(last.split('|') if last!='0'else[])==sorted(f'{k}:{v}'for k,v in counts.items())
+              if mode in ('mixed150','plant','chromosome') and platform.python_implementation()=='CPython':
+                  import tracemalloc
+                  peaks=[]
+                  for fn in impl:
+                      gc.collect()
+                      tracemalloc.start()
+                      _,result=timed(fn,argv)
+                      peaks.append(tracemalloc.get_traced_memory()[1])
+                      tracemalloc.stop()
+                      assert result==results[0]
+                  print('PEAK',mode,peaks)
+              med=[round(statistics.median(x),3)for x in samples]
+              saved=[round(statistics.median(100*(1-v/u)for u,v in zip(samples[i],samples[j])),2)for i,j in [(0,1),(0,2),(0,3),(2,1),(3,1)]]
+              wins=[sum(v<u for u,v in zip(samples[i],samples[j]))for i,j in [(0,1),(0,2),(0,3),(2,1),(3,1)]]
+              print('MATCH_WINDOW',mode,rows,dict(mixes))
+              print('RESULT',mode,rounds,med,saved,wins)
+              print('RAW',mode,samples)
+          for width in (75,150,500):
+              plain=[]
+              mixed=[]
+              allrows=[]
+              with Fasta('plant.fa')as ref:
+                  # Round-robin all records. Each window is contiguous and non-overlapping.
+                  seqs={k:str(ref[k][:]) for k in ref.keys()}
+              for a in range(0,149115-width,width):
+                  for k,s in seqs.items():
+                      seq=s[a:a+width]
+                      if len(seq)!=width:continue
+                      rec=(k,a+1,a+width,seq)
+                      key=set(seq.upper())-set('ATCGN-')
+                      group=mixed if key else plain
+                      if len(group)<1000:group.append(rec)
+                      if len(allrows)<1000:allrows.append(rec)
+                  if len(plain)>=1000 and len(mixed)>=1000:break
+              for label,rows in [('mixed',mixed),('plain',plain),('unfiltered',allrows)]:
+                  if label!='mixed'and width!=150:continue
+                  if not rows:continue
+                  measure(label+str(width),'plant.fa',[f'{k}:{a}-{b}'for k,a,b,_ in rows],12,rows)
+              del seqs
+          with Path('mixed-short.fa').open('w')as out:
+              for i in range(1000):out.write(f'>synthetic{i}\n'+('RynNacGT-.'*16)+'\n')
+          measure('synthetic160','mixed-short.fa',[],12)
+          for mode,file in [('plant','plant.fa'),('alignment','alignment.fa'),('chromosome','hg38.chr22.fasta'),('polyN','polyN.fa'),('run','run.fa'),('one-other','one-other.fa'),('late','late.fa'),('dense','dense.fa'),('protein','protein.fa')]:
+              measure(mode,file,[],8 if mode=='chromosome'else 12)
+          PY
+          git diff --exit-code HEAD -- pyfaidx tests
