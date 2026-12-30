@@ -1,0 +1,142 @@
+name: Time the installed faidx command including startup, indexing and TSV writes
+on:
+  push:
+    branches: ['verify/faidx-installed-5693d39']
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 5693d3996d0f9e5b54edb8f61dd5663637550454
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install both versions in separate environments
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 5693d3996d0f9e5b54edb8f61dd5663637550454
+          test "$(git rev-parse HEAD^)" = 2172f602f1d1c657a190f3317a351b1a06d9ab41
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'pyfaidx/cli.py\ntests/test_faidx.py')"
+          mkdir bench
+          cd bench
+          # Both archives lack .git. Supply identical distribution metadata.
+          export SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0
+          for label in A B; do
+            ref=HEAD
+            if [ "$label" = A ]; then ref=HEAD^; fi
+            mkdir "src$label"
+            git -C .. archive "$ref" | tar -xf - -C "src$label"
+            python -m venv --without-pip "env$label"
+            python -m pip --python "env$label/bin/python" install --no-cache-dir "./src$label"
+            "env$label/bin/python" - "$label" <<'PY'
+          from pathlib import Path
+          import sys, packaging, pyfaidx
+          from pyfaidx import cli
+          label = sys.argv[1]
+          root = Path('env' + label).resolve()
+          for module in (pyfaidx, cli):
+              f = Path(module.__file__).resolve()
+              assert f.is_relative_to(root)
+              assert f.read_bytes() == (Path('src'+label) / 'pyfaidx' / f.name).read_bytes()
+          entry = (root / 'bin/faidx').read_text()
+          assert 'pyfaidx.cli' in entry and 'main' in entry
+          print('INSTALLED', label, sys.version, pyfaidx.__version__, packaging.__version__, cli.__file__)
+          PY
+            "env$label/bin/faidx" --version
+          done
+          cmp srcA/pyfaidx/__init__.py srcB/pyfaidx/__init__.py
+          git -C .. show HEAD^:pyfaidx/cli.py | cmp - srcA/pyfaidx/cli.py
+          cmp ../pyfaidx/cli.py srcB/pyfaidx/cli.py
+      - name: Get public input data
+        working-directory: bench
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/dereneaton/pedicularis-WB-GBS/bb068f11554598dc20f13a34b603f0c1d1776319/min10_c85d5f2h5_outfiles/min10_c85d5f2h5.phy -o plant.phy
+          test "$(stat -c %s plant.phy)" = 7158250
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nf-core/test-datasets/e4ced84917885b8875fe1324a0236ab6f45c0de5/data/genomics/homo_sapiens/genome/chr22/sequence/hg38.chr22.fasta -o chr22.fa
+          test "$(stat -c %s chr22.fa)" = 51326778
+      - name: Compare fresh commands and verify TSV and index bytes
+        working-directory: bench
+        env:
+          PYTHONHASHSEED: '71'
+        run: |
+          python -u - <<'PY'
+          import json, random, subprocess, time
+          from collections import Counter
+          from pathlib import Path
+          from statistics import median
+          print(next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+          dims, *rows = [s.split() for s in Path('plant.phy').read_text('ascii').splitlines() if s.strip()]
+          assert list(map(int, dims)) == [48, 149114] and len(rows) == 48
+          with Path('plant.fa').open('w') as f:
+              for i, (_, bases) in enumerate(rows):
+                  assert len(bases) == 149114
+                  f.write(f'>plant{i}\n')
+                  for j in range(0, len(bases), 71):
+                      f.write(bases[j:j+71]+'\n')
+          regions = [f'plant{i%48}:{1+150*(i//48)}-{150*(1+i//48)}' for i in range(1000)]
+          rng = random.Random(31)
+          output = Path('counts.tsv')
+          reference = {}
+          indices = {}
+          for tag, file, parts, n, rounds in [
+              ('one', 'plant.fa', regions[:1], 1, 24),
+              ('windows', 'plant.fa', regions, 1000, 24),
+              ('plant', 'plant.fa', [], 48, 16),
+              ('chr22', 'chr22.fa', [], 1, 12),
+          ]:
+              index = Path(file+'.fai')
+              flags = ['-i', 'nucleotide', '-o', str(output), file] + parts
+              # For the two full exports also measure creation of a fresh index.
+              for rebuild in ([False, True] if not parts else [False]):
+                  print('CASE', tag, 'build-index', rebuild, flags[:7])
+                  order = ['AB', 'BA'] * (rounds // 2)
+                  rng.shuffle(order)
+                  values = []
+                  for i, pair in enumerate(['AB', 'BA'] + order):
+                      times = {}
+                      for label in pair:
+                          if rebuild:
+                              index.unlink(missing_ok=True)
+                          stat = index.stat().st_mtime_ns if index.exists() else None
+                          output.unlink(missing_ok=True)
+                          cmd = ['env'+label+'/bin/faidx', *flags]
+                          start = time.perf_counter_ns()
+                          p = subprocess.run(cmd, capture_output=True, check=True, timeout=30)
+                          times[label] = (time.perf_counter_ns() - start) / 1e6
+                          assert not p.stdout and not p.stderr, (p.stdout[:120], p.stderr[:120])
+                          if stat is not None:
+                              assert stat == index.stat().st_mtime_ns
+                          data = output.read_bytes()
+                          fai = index.read_bytes()
+                          assert fai and indices.setdefault(file, fai) == fai
+                          assert data == reference.setdefault(tag, data)
+                          if i == 0 and label == 'A':
+                              header, *lines = data.decode('ascii').splitlines()
+                              assert header.split() == 'name start end A T C G N others'.split()
+                              assert len(lines) == n
+                              for line in lines:
+                                  fields = line.split('\t')
+                                  a, b = map(int, fields[1:3])
+                                  counts = dict(zip('ATCGN', map(int, fields[3:8])))
+                                  if fields[8] != '0':
+                                      counts.update({k:int(v) for k,v in (item.split(':') for item in fields[8].split('|'))})
+                                  assert sum(counts.values()) == b-a+1
+                                  if file == 'plant.fa':
+                                      seq = rows[int(fields[0][5:])][1][a-1:b].upper()
+                                      assert Counter(counts) == Counter(seq)
+                      if i >= 2:
+                          values.append([times['A'], times['B']])
+                  print('RAW', json.dumps([tag, rebuild, order, values]))
+                  a, b = zip(*values)
+                  print('RESULT',tag,rebuild,rounds,median(a),median(b),median(x-y for x,y in values),median(100*(1-y/x) for x,y in values),sum(y<x for x,y in values))
+          print('MATCH', {tag:len(data) for tag,data in reference.items()}, {k:len(v) for k,v in indices.items()})
+          PY
