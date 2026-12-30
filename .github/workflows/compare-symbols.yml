@@ -53,7 +53,7 @@ jobs:
           import original
           from pyfaidx import cli, Sequence
           assert Path(cli.__file__).resolve()==Path('pyfaidx/cli.py').resolve()
-          import filtered,prefix
+          import filtered,prefix as prefix_scan
           r=random.Random(83)
           seqs=['','t','X','AaT','-','n','yY-?','Straße','GTéπN','...','\u0131Aŕ']
           for n in range(5):
@@ -76,7 +76,7 @@ jobs:
                   args.reverse=rev
                   a=original.transform_sequence(args,db,'test')
                   b=cli.transform_sequence(args,db,'test')
-                  assert a==b==filtered.transform_sequence(args,db,'test')==prefix.transform_sequence(args,db,'test'),(seq[:50],a,b)
+                  assert a==b==filtered.transform_sequence(args,db,'test')==prefix_scan.transform_sequence(args,db,'test'),(seq[:50],a,b)
                   fields=b.rstrip('\n').split('\t')
                   freq=collections.Counter(seq.upper())
                   assert list(map(int,fields[3:8]))==[freq.pop(c,0)for c in 'ATCGN']
@@ -103,8 +103,8 @@ jobs:
           import original
           from pyfaidx import cli, Fasta
           from pathlib import Path
-          import filtered,prefix
-          impl=[original.main,cli.main,filtered.main,prefix.main]
+          import filtered,prefix as prefix_scan
+          impl=[original.main,cli.main,filtered.main,prefix_scan.main]
           print('SOURCES',[(fn.__module__,fn.__code__.co_filename) for fn in impl])
           assert len(set(fn.__code__.co_filename for fn in impl))==4
           print('ENV',platform.python_implementation(),sys.version.splitlines()[0])
